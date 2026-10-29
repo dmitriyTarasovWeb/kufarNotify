@@ -134,6 +134,8 @@ const changeCategoryData = (categoryId, subcategoryId, categoryTxt, objectLink, 
 const lodash = require('lodash');
 const fs = require('fs');
 const path = require('path');
+
+// Sharp загружается лениво: если зависимость не установлена, бот продолжит работу, а фото-проверка перейдёт на текстовый анализ.
 const TelegramBot = require('node-telegram-bot-api');
 const { addUncaughtExceptionCaptureCallback } = require('process');
 
@@ -168,9 +170,7 @@ const GEMINI_MODELS = [
     'gemini-3.8-flash',
     'gemini-3.7-flash',
     'gemini-3.6-flash',
-    'gemini-3-flash-preview',
-    'gemini-4-argon',
-    'gemini-3.1-pro-preview', 
+    'gemini-3-flash-preview'
 ];
 
 function parseArr(arr) {
@@ -544,6 +544,18 @@ bot.on('callback_query', (callbackQuery) => {
             return;
         }
 
+        if (action === 'ai_photo_check_toggle') {
+            if (!getAiApiKeys(objectLink).length) {
+                bot.sendMessage(chatId, 'Сначала добавьте API-токен.');
+                return;
+            }
+
+            objectLink.aiPhotoCheckEnabled = !getAiPhotoCheckEnabled(objectLink);
+            writeUpdatesToFile(objectLink, chatId);
+            sendAiPanel(chatId, objectLink, msg.message_id);
+            return;
+        }
+
         if (action === 'ai_toggle') {
             if (!getAiApiKeys(objectLink).length) {
                 bot.sendMessage(chatId, 'Сначала добавьте API-токен.');
@@ -683,6 +695,7 @@ const readDataFromFiles = () => {
 
                 exemplar.aiSendRejected = parsedJson.aiSendRejected === undefined ? true : Boolean(parsedJson.aiSendRejected);
                 exemplar.aiShowExplanations = parsedJson.aiShowExplanations === undefined ? true : Boolean(parsedJson.aiShowExplanations);
+                exemplar.aiPhotoCheckEnabled = Boolean(parsedJson.aiPhotoCheckEnabled);
 
                 delete exemplar.aiApiKey;
 
@@ -749,6 +762,9 @@ const getAiSendRejected = objectLink => objectLink.aiSendRejected === undefined 
 
 const getAiShowExplanations = objectLink => objectLink.aiShowExplanations === undefined ? true : Boolean(objectLink.aiShowExplanations);
 
+// По умолчанию выключено, чтобы существующим пользователям не добавлять новые API-запросы неожиданно.
+const getAiPhotoCheckEnabled = objectLink => Boolean(objectLink.aiPhotoCheckEnabled);
+
 const maskAiApiKey = key => key.length <= 8 ? `${key.slice(0, 2)}…` : `${key.slice(0, 4)}…${key.slice(-4)}`;
 
 const getAiKeyboard = objectLink => {
@@ -782,6 +798,13 @@ const getAiKeyboard = objectLink => {
                 ? '📝 Пояснения AI: ВКЛ'
                 : '📝 Пояснения AI: ВЫКЛ',
             callback_data: 'ai_explanations_toggle'
+        }]);
+
+        keyboard.push([{
+            text: getAiPhotoCheckEnabled(objectLink)
+                ? '🖼 Проверка по фото: ВКЛ'
+                : '🖼 Проверка по фото: ВЫКЛ',
+            callback_data: 'ai_photo_check_toggle'
         }]);
 
         keyboard.push([{
@@ -849,13 +872,19 @@ const sendAiPanel = (chatId, objectLink, messageId) => {
         ? `\nПояснения AI: <b>${getAiShowExplanations(objectLink) ? 'включены' : 'выключены'}</b>`
         : '';
 
+    const photoCheckStatus = hasKeys
+        ? `\nПроверка по фото: <b>${getAiPhotoCheckEnabled(objectLink) ? 'включена' : 'выключена'}</b>`
+        : '';
+
     const explanationText = !hasKeys
         ? 'Добавьте API-токен, чтобы включить AI-фильтр.'
-        : (getAiShowExplanations(objectLink)
-            ? 'В объявлениях будут отображаться решение AI и краткое объяснение. Ошибки открываются по кнопке отчёта.'
-            : 'Пояснения к решениям отключены. Ошибки по-прежнему отмечаются кратко с кнопкой подробного отчёта.');
+        : (getAiPhotoCheckEnabled(objectLink)
+            ? 'Если AI не сможет уверенно оценить объявление по тексту, он запросит дополнительное исследование и проанализирует до 8 фотографий каждого выбранного объявления. Повторное исследование выполняется один раз.'
+            : (getAiShowExplanations(objectLink)
+                ? 'Выполняется обычная одноэтапная проверка. Пока проверка по фото выключена, дополнительные запросы для исследования не выполняются. В объявлениях будут отображаться решение AI и краткое объяснение.'
+                : 'Пояснения к решениям отключены. Проверка по фото выключена, поэтому дополнительных исследовательских запросов не будет. Ошибки по-прежнему отмечаются кратко с кнопкой подробного отчёта.'));
 
-    const text = `<b>AI-фильтр объявлений (Gemini)</b>\n\nСтатус: <b>${status}</b>\nТокенов: <b>${keys.length}/${MAX_GEMINI_API_KEYS}</b>\nПромпт: <b>${promptStatus}</b>${rejectedStatus}${explanationsStatus}${autoDisabledText}\n\n${explanationText}`;
+    const text = `<b>AI-фильтр объявлений (Gemini)</b>\n\nСтатус: <b>${status}</b>\nТокенов: <b>${keys.length}/${MAX_GEMINI_API_KEYS}</b>\nПромпт: <b>${promptStatus}</b>${rejectedStatus}${explanationsStatus}${photoCheckStatus}${autoDisabledText}\n\n${explanationText}`;
 
     if (messageId) {
         bot.editMessageText(text, { chat_id: chatId, message_id: messageId, parse_mode: 'HTML', ...getAiKeyboard(objectLink) }).catch(() => {
@@ -887,12 +916,355 @@ const sendAiWeeklyReport = async chatId => {
     }
 };
 
-const callGemini = async (apiKey, prompt, ads, model = GEMINI_MODELS[0]) => {
+const buildGeminiSystemPrompt = (prompt, mode = 'standard') => {
+    const standardSystemPrompt = `${prompt}\n\nОБЯЗАТЕЛЬНЫЕ ТЕХНИЧЕСКИЕ ПРАВИЛА ОТВЕТА:\n1. Оцени каждое объявление отдельно и реши, соответствует ли оно интересам пользователя и заданному промпту.\n2. Используй только ID из входного списка. Не придумывай, не изменяй и не переставляй ID между объявлениями.\n3. Верни строго валидный JSON без Markdown, пояснений и текста вокруг. Формат: {"decisions":[{"id":"ID_1","keep":true,"reason":"Краткая причина решения"}]}.\n4. Верни ровно одно решение для каждого входного объявления. Не пропускай объявления.\n5. Поле keep должно быть true, если объявление подходит и его следует оставить, или false, если оно не подходит.\n6. В поле reason напиши короткое объяснение решения на русском языке, желательно одним предложением и не длиннее 160 символов.\n7. Если keep=true, объясни, какие признаки объявления соответствуют запросу пользователя. Если keep=false, объясни конкретную причину несоответствия.\n8. Используй двухэтапный анализ информации об объявлении. СНАЧАЛА анализируй основную информацию: название (title), описание (description), цену, категорию и локацию. Если этих данных достаточно, чтобы уверенно оценить соответствие объявления запросу пользователя, принимай решение на их основании. Не используй дополнительные характеристики attributes без необходимости и не ищи в них дополнительные причины для отклонения подходящего объявления. ТОЛЬКО ЕСЛИ основной информации недостаточно, она неоднозначна или не позволяет уверенно определить важные характеристики товара, обратись к полю attributes. Используй его исключительно для уточнения конкретных недостающих сведений: типа товара, объёма памяти, форм-фактора, состояния и других характеристик. Дополнительные атрибуты являются вспомогательным источником, а не заменой основной информации. Не позволяй им без необходимости менять решение, уже обоснованное достаточными основными данными. Если основная информация прямо противоречит атрибутам, не игнорируй это противоречие и не делай необоснованных выводов. Если и после проверки атрибутов данных недостаточно, прямо укажи это в причине решения. Не выдумывай отсутствующие факты.9. Не добавляй длинные рассуждения. Нужна только краткая причина, понятная пользователю и полезная для корректировки промпта.\n10. Если данных недостаточно, прямо укажи это в причине вместо догадок.\n11. Если входной список пуст, верни {"decisions":[]}.\n12. ID всегда должны быть строками, поле keep — логическим значением, поле reason — строкой.`;
+
+    if (mode === 'triage') {
+        return `${prompt}\n\nРЕЖИМ ПЕРВОГО ЭТАПА — ОПРЕДЕЛЕНИЕ НЕОПРЕДЕЛЁННЫХ ОБЪЯВЛЕНИЙ:\n` +
+            `Оцени сначала основную информацию: название, описание, цену, категорию и локацию. К attributes обращайся только тогда, когда основной информации недостаточно для уточнения конкретных характеристик; не позволяй атрибутам без необходимости менять уже обоснованное решение. Не анализируй фотографии на этом этапе.\n` +
+            `Верни строго JSON формата {\"decisions\":[{\"id\":\"ID_1\",\"keep\":true,\"reason\":\"Краткая причина\"}],\"additionalResearch\":[\"ID_3\"]}.\n` +
+            `decisions содержит окончательные решения ТОЛЬКО для объявлений, которые можно уверенно оценить по имеющимся данным.\n` +
+            `Если по имеющимся фактам нельзя с достаточной уверенностью принять решение — например, не хватает существенной информации о самом товаре, его модели, состоянии, комплектности или важной характеристике — добавь ID в массив additionalResearch и НЕ добавляй это объявление в decisions. Недостаток данных или неоднозначность сами по себе не означают, что объявление плохое. Не выдумывай факты.\n` +
+            `Если объявление явно не подходит по запросу или есть конкретный факт несоответствия, отклони его обычным решением keep=false; не отправляй такие объявления на дополнительное исследование без причины.\n` +
+            `Каждый входной ID должен находиться ровно в одном месте: либо в decisions, либо в additionalResearch. Не дублируй ID. additionalResearch — массив строковых ID из входного списка, не объекты и не описания. Не выдумывай дополнительные ID.\n` +
+            `reason — короткое объяснение на русском, не длиннее 160 символов. Ответ только валидный JSON, без Markdown и любого текста вне JSON. Если вход пуст, верни {\"decisions\":[],\"additionalResearch\":[]}.`;
+    }
+
+    if (mode === 'finalResearch') {
+        return `${standardSystemPrompt}\n\nЭТО ФИНАЛЬНЫЙ ЭТАП ДОПОЛНИТЕЛЬНОГО ИССЛЕДОВАНИЯ. ` +
+            `Оцени только объявления, переданные в этом запросе. Для каждого объявления могут быть приложены несколько фотографий; анализируй все приложенные изображения именно этого ID вместе с названием, описанием, ценой, категорией, локацией и attributes. ` +
+            `Особое внимание уделяй маркировкам, модели, наклейкам, надписям, разъёмам, комплектности, следам повреждений и другим мелким визуальным деталям. Не утверждай, что увидел маркировку, если она нечитаема. ` +
+            `Фотографии являются дополнительным источником фактов: не выдумывай невидимые характеристики и не считай отсутствие фотографии доказательством неисправности или несоответствия. Если изображения не приложены или часть из них не удалось загрузить, опирайся на реально доступные данные и не утверждай, что видел недоступные фотографии. ` +
+            `Верни окончательное решение для каждого входного ID строго в формате decisions с двумя полями решения: keep и reason. ` +
+            `Не возвращай additionalResearch и не запрашивай повторное исследование ни при каких обстоятельствах: это последний этап.`;
+    }
+
+    return standardSystemPrompt;
+};
+
+const MAX_AI_RESEARCH_ADS_PER_REQUEST = 1;
+const MAX_AI_PHOTOS_PER_AD = 8;
+const MAX_AI_SOURCE_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_AI_SOURCE_BYTES_PER_AD = 32 * 1024 * 1024;
+// Inline image data is base64-expanded by about 33%; keep a margin under Gemini's 20 MB request limit.
+const MAX_AI_INLINE_IMAGE_BYTES_PER_REQUEST = 11 * 1024 * 1024;
+const MAX_AI_IMAGE_DIMENSION = 2560;
+const AI_IMAGE_DOWNLOAD_TIMEOUT_MS = 10000;
+
+let sharpForAiPhotos;
+const getSharpForAiPhotos = () => {
+    if (!sharpForAiPhotos) sharpForAiPhotos = require('sharp');
+    return sharpForAiPhotos;
+};
+
+const isAllowedAiPhotoUrl = value => {
+    if (typeof value !== 'string' || !value.trim()) return null;
+
+    try {
+        const url = new URL(value.trim());
+        const configuredEndpoint = new URL(IMAGE_ENDPOINT);
+
+        // Разрешаем только тот же хост изображений, который использует парсер Kufar.
+        if (url.origin !== configuredEndpoint.origin) return null;
+        if (url.username || url.password || !['http:', 'https:'].includes(url.protocol)) return null;
+        url.hash = '';
+
+        if (EMPTY_IMAGE_URL) {
+            try {
+                const placeholder = new URL(EMPTY_IMAGE_URL);
+                placeholder.hash = '';
+                if (url.href === placeholder.href) return null;
+            } catch (_) {
+                // Некорректный URL заглушки не должен блокировать валидное фото.
+            }
+        }
+
+        return url.href;
+    } catch (_) {
+        return null;
+    }
+};
+
+const selectEvenlySpacedAiPhotos = (urls, limit = MAX_AI_PHOTOS_PER_AD) => {
+    if (urls.length <= limit) return urls;
+    if (limit <= 1) return [urls[0]];
+
+    const selected = [];
+    for (let i = 0; i < limit; i++) {
+        const index = Math.round(i * (urls.length - 1) / (limit - 1));
+        selected.push(urls[index]);
+    }
+    return [...new Set(selected)];
+};
+
+const getAiPhotoUrls = ad => {
+    const sourceImages = Array.isArray(ad && ad.img) ? ad.img : [];
+    const urls = [];
+    const seen = new Set();
+
+    for (const image of sourceImages) {
+        const url = isAllowedAiPhotoUrl(image && image.media);
+        if (url && !seen.has(url)) {
+            urls.push(url);
+            seen.add(url);
+        }
+    }
+
+    return selectEvenlySpacedAiPhotos(urls);
+};
+
+const downloadAiPhotoBuffer = async photoUrl => {
+    let currentUrl = isAllowedAiPhotoUrl(photoUrl);
+    if (!currentUrl) throw new Error('URL фотографии не входит в разрешённый домен Kufar');
+
+    for (let redirectCount = 0; redirectCount <= 3; redirectCount++) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), AI_IMAGE_DOWNLOAD_TIMEOUT_MS);
+
+        try {
+            const response = await fetch(currentUrl, {
+                method: 'GET',
+                redirect: 'manual',
+                headers: { Accept: 'image/jpeg,image/png,image/webp,image/*;q=0.8' },
+                signal: controller.signal
+            });
+
+            if ([301, 302, 303, 307, 308].includes(response.status)) {
+                const location = response.headers.get('location');
+                if (response.body) await response.body.cancel().catch(() => {});
+                if (!location || redirectCount === 3) throw new Error('слишком много перенаправлений при загрузке фото');
+                const nextUrl = isAllowedAiPhotoUrl(new URL(location, currentUrl).href);
+                if (!nextUrl) throw new Error('перенаправление фото ведёт за пределы разрешённого домена Kufar');
+                currentUrl = nextUrl;
+                continue;
+            }
+
+            if (!response.ok) throw new Error(`сервер фотографий вернул HTTP ${response.status}`);
+
+            const contentType = String(response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+            if (contentType && !contentType.startsWith('image/')) {
+                throw new Error(`сервер вернул не изображение (${contentType})`);
+            }
+
+            const contentLength = Number(response.headers.get('content-length') || 0);
+            if (contentLength > MAX_AI_SOURCE_IMAGE_BYTES) {
+                if (response.body) await response.body.cancel().catch(() => {});
+                throw new Error(`исходное фото больше ${Math.round(MAX_AI_SOURCE_IMAGE_BYTES / 1024 / 1024)} МБ`);
+            }
+
+            if (!response.body || typeof response.body.getReader !== 'function') {
+                const buffer = Buffer.from(await response.arrayBuffer());
+                if (buffer.length > MAX_AI_SOURCE_IMAGE_BYTES) throw new Error('исходное фото превышает лимит размера');
+                if (!buffer.length) throw new Error('получено пустое изображение');
+                return buffer;
+            }
+
+            const reader = response.body.getReader();
+            const chunks = [];
+            let totalBytes = 0;
+
+            try {
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    totalBytes += value.byteLength;
+                    if (totalBytes > MAX_AI_SOURCE_IMAGE_BYTES) {
+                        await reader.cancel().catch(() => {});
+                        throw new Error('исходное фото превышает лимит размера');
+                    }
+                    chunks.push(Buffer.from(value));
+                }
+            } finally {
+                reader.releaseLock();
+            }
+
+            if (!totalBytes) throw new Error('получено пустое изображение');
+            return Buffer.concat(chunks, totalBytes);
+        } catch (error) {
+            if (error && error.name === 'AbortError') {
+                throw new Error(`тайм-аут загрузки фото (${AI_IMAGE_DOWNLOAD_TIMEOUT_MS / 1000} сек.)`);
+            }
+            throw error;
+        } finally {
+            clearTimeout(timeout);
+        }
+    }
+
+    throw new Error('не удалось загрузить фото');
+};
+
+const processAiPhotoBuffer = async (sourceBuffer, maxDimension = MAX_AI_IMAGE_DIMENSION, forceReencode = false) => {
+    const sharp = getSharpForAiPhotos();
+    const pipeline = sharp(sourceBuffer, { failOn: 'none', limitInputPixels: 60000000 });
+    const metadata = await pipeline.metadata();
+
+    if (!metadata.width || !metadata.height || !metadata.format) {
+        throw new Error('не удалось определить формат или размеры фотографии');
+    }
+
+    const mimeByFormat = {
+        jpeg: 'image/jpeg',
+        jpg: 'image/jpeg',
+        png: 'image/png',
+        webp: 'image/webp'
+    };
+    const originalMimeType = mimeByFormat[metadata.format];
+    const needsResize = Math.max(metadata.width, metadata.height) > maxDimension;
+    const needsRotate = metadata.orientation && metadata.orientation !== 1;
+    const canKeepOriginal = !forceReencode && !needsResize && !needsRotate && Boolean(originalMimeType);
+
+    if (canKeepOriginal) {
+        return {
+            buffer: sourceBuffer,
+            mimeType: originalMimeType,
+            width: metadata.width,
+            height: metadata.height
+        };
+    }
+
+    const result = await sharp(sourceBuffer, { failOn: 'none', limitInputPixels: 60000000 })
+        .rotate()
+        .resize({
+            width: maxDimension,
+            height: maxDimension,
+            fit: 'inside',
+            withoutEnlargement: true
+        })
+        .jpeg({ quality: 100, chromaSubsampling: '4:4:4' })
+        .toBuffer({ resolveWithObject: true });
+
+    return {
+        buffer: result.data,
+        mimeType: 'image/jpeg',
+        width: result.info.width,
+        height: result.info.height
+    };
+};
+
+const prepareAiPhotosForAd = async (ad, adId) => {
+    const photoUrls = getAiPhotoUrls(ad);
+    if (!photoUrls.length) return { photos: [], requestedCount: 0 };
+
+    try {
+        getSharpForAiPhotos();
+    } catch (error) {
+        console.error('Не установлен пакет sharp: для проверки фото выполните npm install sharp. Текстовая дополнительная проверка продолжится без изображений.');
+        return { photos: [], requestedCount: photoUrls.length };
+    }
+
+    const sourcePhotos = [];
+    let totalSourceBytes = 0;
+
+    for (const photoUrl of photoUrls) {
+        if (totalSourceBytes >= MAX_AI_SOURCE_BYTES_PER_AD) {
+            console.warn(`AI фото ${adId}: достигнут лимит общего объёма исходных фото; оставшиеся фото пропущены.`);
+            break;
+        }
+
+        try {
+            const buffer = await downloadAiPhotoBuffer(photoUrl);
+            if (totalSourceBytes + buffer.length > MAX_AI_SOURCE_BYTES_PER_AD) {
+                console.warn(`AI фото ${adId}: одно из фото пропущено из-за лимита общего объёма исходных фото.`);
+                continue;
+            }
+            totalSourceBytes += buffer.length;
+            sourcePhotos.push({ buffer, url: photoUrl });
+        } catch (error) {
+            console.warn(`AI фото ${adId}: не удалось загрузить фото: ${error.message}`);
+        }
+    }
+
+    if (!sourcePhotos.length) {
+        return { photos: [], requestedCount: photoUrls.length };
+    }
+
+    // Сначала сохраняем максимум деталей: 2560 px и JPEG quality 100.
+    // Если общий inline-пакет слишком велик, уменьшаем разрешение, но не quality.
+    const maxDimensions = [MAX_AI_IMAGE_DIMENSION, 2048, 1792, 1536, 1280, 1024];
+    let processedPhotos = [];
+
+    for (let i = 0; i < maxDimensions.length; i++) {
+        processedPhotos = [];
+        for (const sourcePhoto of sourcePhotos) {
+            try {
+                processedPhotos.push(await processAiPhotoBuffer(
+                    sourcePhoto.buffer,
+                    maxDimensions[i],
+                    i > 0
+                ));
+            } catch (error) {
+                console.warn(`AI фото ${adId}: не удалось подготовить изображение: ${error.message}`);
+            }
+        }
+
+        const totalBytes = processedPhotos.reduce((sum, photo) => sum + photo.buffer.length, 0);
+        if (totalBytes <= MAX_AI_INLINE_IMAGE_BYTES_PER_REQUEST || i === maxDimensions.length - 1) break;
+    }
+
+    let totalBytes = processedPhotos.reduce((sum, photo) => sum + photo.buffer.length, 0);
+    while (totalBytes > MAX_AI_INLINE_IMAGE_BYTES_PER_REQUEST && processedPhotos.length > 1) {
+        // Крайний случай: оставляем фото равномерно по галерее, сохраняя разные ракурсы.
+        const reduced = selectEvenlySpacedAiPhotos(processedPhotos, Math.max(1, processedPhotos.length - 1));
+        processedPhotos = reduced;
+        totalBytes = processedPhotos.reduce((sum, photo) => sum + photo.buffer.length, 0);
+    }
+
+    if (totalBytes > MAX_AI_INLINE_IMAGE_BYTES_PER_REQUEST) {
+        console.warn(`AI фото ${adId}: даже одно изображение слишком велико для безопасного inline-запроса; изображение пропущено.`);
+        return { photos: [], requestedCount: photoUrls.length };
+    }
+
+    console.log(`AI фото ${adId}: подготовлено ${processedPhotos.length}/${photoUrls.length}, общий размер ${(totalBytes / 1024 / 1024).toFixed(2)} МБ, quality=100`);
+    return { photos: processedPhotos, requestedCount: photoUrls.length };
+};
+
+const buildGeminiUserParts = (ads, options = {}) => {
+    const parts = [{ text: `ОБЪЯВЛЕНИЯ ДЛЯ АНАЛИЗА (JSON):\n${JSON.stringify(ads)}` }];
+    const photosByAd = options.photosByAd && typeof options.photosByAd === 'object'
+        ? options.photosByAd
+        : {};
+    const requestedPhotoCounts = options.requestedPhotoCounts && typeof options.requestedPhotoCounts === 'object'
+        ? options.requestedPhotoCounts
+        : {};
+    const unavailableImageIds = options.unavailableImageIds instanceof Set
+        ? options.unavailableImageIds
+        : new Set();
+
+    for (const ad of ads) {
+        const photos = Array.isArray(photosByAd[ad.id]) ? photosByAd[ad.id] : [];
+        if (photos.length) {
+            parts.push({
+                text: `ФОТОГРАФИИ ОБЪЯВЛЕНИЯ ${ad.id}: загружено ${photos.length} из ${requestedPhotoCounts[ad.id] || photos.length} выбранных фотографий. Анализируй каждое изображение вместе с остальными и сопоставляй детали только с этим объявлением.`
+            });
+
+            photos.forEach((photo, index) => {
+                parts.push({ text: `Фотография ${index + 1} из ${photos.length} для объявления ${ad.id}. Проверь видимые маркировки, модель, наклейки, надписи, состояние и комплектность.` });
+                parts.push({
+                    inlineData: {
+                        mimeType: photo.mimeType,
+                        data: photo.buffer.toString('base64')
+                    },
+                    // Более высокая детализация полезна для чтения мелких маркировок.
+                    mediaResolution: { level: 'media_resolution_high' }
+                });
+            });
+        } else if (unavailableImageIds.has(ad.id)) {
+            parts.push({
+                text: `Фотографии объявления ${ad.id} не удалось загрузить или подготовить. Оцени объявление по доступным текстовым данным и не утверждай, что видел изображения.`
+            });
+        }
+    }
+
+    return parts;
+};
+
+const callGemini = async (apiKey, prompt, ads, model = GEMINI_MODELS[0], options = {}) => {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000);
+    const timeoutMs = options.hasInlineImages ? 60000 : 20000;
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
-    const systemPrompt = `${prompt}\n\nОБЯЗАТЕЛЬНЫЕ ТЕХНИЧЕСКИЕ ПРАВИЛА ОТВЕТА:\n1. Оцени каждое объявление отдельно и реши, соответствует ли оно интересам пользователя и заданному промпту.\n2. Используй только ID из входного списка. Не придумывай, не изменяй и не переставляй ID между объявлениями.\n3. Верни строго валидный JSON без Markdown, пояснений и текста вокруг. Формат: {"decisions":[{"id":"ID_1","keep":true,"reason":"Краткая причина решения"}]}.\n4. Верни ровно одно решение для каждого входного объявления. Не пропускай объявления.\n5. Поле keep должно быть true, если объявление подходит и его следует оставить, или false, если оно не подходит.\n6. В поле reason напиши короткое объяснение решения на русском языке, желательно одним предложением и не длиннее 160 символов.\n7. Если keep=true, объясни, какие признаки объявления соответствуют запросу пользователя. Если keep=false, объясни конкретную причину несоответствия.\n8. Используй двухэтапный анализ информации об объявлении. СНАЧАЛА анализируй основную информацию: название (title), описание (description), цену, категорию и локацию. Если этих данных достаточно, чтобы уверенно оценить соответствие объявления запросу пользователя, принимай решение на их основании. Не используй дополнительные характеристики attributes без необходимости и не ищи в них дополнительные причины для отклонения подходящего объявления. ТОЛЬКО ЕСЛИ основной информации недостаточно, она неоднозначна или не позволяет уверенно определить важные характеристики товара, обратись к полю attributes. Используй его исключительно для уточнения конкретных недостающих сведений: типа товара, объёма памяти, форм-фактора, состояния и других характеристик. Дополнительные атрибуты являются вспомогательным источником, а не заменой основной информации. Не позволяй им без необходимости менять решение, уже обоснованное достаточными основными данными. Если основная информация прямо противоречит атрибутам, не игнорируй это противоречие и не делай необоснованных выводов. Если и после проверки атрибутов данных недостаточно, прямо укажи это в причине решения. Не выдумывай отсутствующие факты.9. Не добавляй длинные рассуждения. Нужна только краткая причина, понятная пользователю и полезная для корректировки промпта.\n10. Если данных недостаточно, прямо укажи это в причине вместо догадок.\n11. Если входной список пуст, верни {"decisions":[]}.\n12. ID всегда должны быть строками, поле keep — логическим значением, поле reason — строкой.`;
+    const systemPrompt = buildGeminiSystemPrompt(prompt, options.mode);
 
     let firstTime = new Date().getTime();
 
@@ -910,11 +1282,9 @@ const callGemini = async (apiKey, prompt, ads, model = GEMINI_MODELS[0]) => {
                 },
                 contents: [{
                     role: 'user',
-                    parts: [{
-                        text: `ОБЪЯВЛЕНИЯ ДЛЯ АНАЛИЗА (JSON):\n${JSON.stringify(ads)}`
-                    }]
+                    parts: buildGeminiUserParts(ads, options)
                 }],
-                generationConfig: {
+                                generationConfig: {
                     responseMimeType: 'application/json',
                     thinkingConfig: {
                         thinkingLevel: 'high'
@@ -966,8 +1336,10 @@ const callGemini = async (apiKey, prompt, ads, model = GEMINI_MODELS[0]) => {
             throw new Error('В JSON отсутствует массив decisions');
         }
 
-        return parsed.decisions
+        const validInputIds = new Set(ads.map(ad => ad && ad.id).filter(id => typeof id === 'string'));
+        const normalizedDecisions = parsed.decisions
             .filter(decision => decision && typeof decision.id === 'string' && typeof decision.keep === 'boolean')
+            .filter(decision => validInputIds.has(decision.id))
             .map(decision => ({
                 id: decision.id,
                 keep: decision.keep,
@@ -975,10 +1347,25 @@ const callGemini = async (apiKey, prompt, ads, model = GEMINI_MODELS[0]) => {
                     ? decision.reason.trim().replace(/\s+/g, ' ').slice(0, 300)
                     : 'Gemini не указал причину решения'
             }));
+
+        if (options.mode === 'triage') {
+            if (!Array.isArray(parsed.additionalResearch)) {
+                throw new Error('В JSON первого этапа отсутствует массив additionalResearch');
+            }
+
+            return {
+                decisions: normalizedDecisions,
+                additionalResearch: [...new Set(parsed.additionalResearch
+                    .filter(id => typeof id === 'string' && validInputIds.has(id)))]
+            };
+        }
+
+        return normalizedDecisions;
     } catch (error) {
         if (error.name === 'AbortError') {
-            const timeoutError = new Error(`Тайм-аут Gemini: модель ${model} не ответила за 20 секунд`);
+            const timeoutError = new Error(`Тайм-аут Gemini: модель ${model} не ответила за ${Math.round(timeoutMs / 1000)} секунд`);
             timeoutError.isTimeout = true;
+            timeoutError.timeoutMs = timeoutMs;
             timeoutError.model = model;
             throw timeoutError;
         }
@@ -990,8 +1377,6 @@ const callGemini = async (apiKey, prompt, ads, model = GEMINI_MODELS[0]) => {
     }
 };
 
-const isGeminiModelRetryError = error => Boolean(error.isTimeout) || Number(error.status) === 503;
-
 const isGeminiQuotaError = error => {
     const status = Number(error.status);
     const errorText = `${error.geminiCode || ''} ${error.message || error}`;
@@ -999,10 +1384,133 @@ const isGeminiQuotaError = error => {
     return status === 429 || /RESOURCE_EXHAUSTED|quota[_\s-]?exceeded|rate[_\s-]?limit|too many requests/i.test(errorText);
 };
 
+// Ошибки квоты обрабатываются отдельно (сменой токена). Временная недоступность,
+// перегрузка, внутренние ошибки сервера и тайм-ауты требуют смены модели.
+const isGeminiModelRetryError = error => {
+    if (Boolean(error && error.isTimeout)) return true;
+    if (isGeminiQuotaError(error)) return false;
+
+    const status = Number(error && error.status);
+    const errorText = `${error && error.geminiCode || ''} ${error && error.message || error || ''} ${error && error.cause && error.cause.message || ''}`;
+    const networkCode = String(error && (error.code || (error.cause && error.cause.code)) || '');
+
+    return [408, 500, 502, 503, 504].includes(status) ||
+        /\b(UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|overload(?:ed|ing)?|temporarily unavailable|internal error|backend error|server error|service unavailable)\b/i.test(errorText) ||
+        /^(ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT)$/.test(networkCode);
+};
+
 const getGeminiModelErrorText = error => {
-    if (error.isTimeout) return 'тайм-аут 20 секунд';
-    if (Number(error.status) === 503) return 'HTTP 503 — модель временно перегружена';
-    return String(error.message || error).replace(/\s+/g, ' ').slice(0, 180);
+    if (error && error.isTimeout) return `тайм-аут ${Math.round((error.timeoutMs || 20000) / 1000)} секунд`;
+    if ([500, 502, 503, 504].includes(Number(error && error.status))) {
+        return `HTTP ${Number(error.status)} — внутренняя ошибка или временная перегрузка Gemini`;
+    }
+    return String(error && (error.message || error) || error).replace(/\s+/g, ' ').slice(0, 180);
+};
+
+// Повторная попытка для второго этапа использует ту же стратегию, что и первый:
+// квота -> следующий токен; нагрузка/тайм-аут -> следующая модель.
+// При исчерпании вариантов ошибка относится только к дополнительному исследованию,
+// поэтому успешный первый этап и весь AI-фильтр не сбрасываются.
+const callGeminiWithFallback = async ({
+    apiKeys,
+    objectLink,
+    chatId,
+    prompt,
+    ads,
+    options,
+    startModelIndex,
+    startKeyIndex,
+    stageLabel = 'Gemini'
+}) => {
+    const modelErrors = [];
+    const quotaErrors = [];
+    let lastError = null;
+
+    for (let modelAttempt = 0; modelAttempt < GEMINI_MODELS.length; modelAttempt++) {
+        const modelIndex = (startModelIndex + modelAttempt) % GEMINI_MODELS.length;
+        const model = GEMINI_MODELS[modelIndex];
+        let moveToNextModel = false;
+
+        for (let keyAttempt = 0; keyAttempt < apiKeys.length; keyAttempt++) {
+            const keyIndex = (startKeyIndex + keyAttempt) % apiKeys.length;
+
+            try {
+                const response = await callGemini(apiKeys[keyIndex], prompt, ads, model, options);
+
+                objectLink.aiCurrentKeyIndex = keyIndex;
+                objectLink.aiCurrentModelIndex = modelIndex;
+                writeUpdatesToFile(objectLink, chatId);
+
+                if (modelErrors.length || quotaErrors.length) {
+                    const previousErrors = [
+                        ...modelErrors.map(item => `${item.model}: ${getGeminiModelErrorText(item.error)}`),
+                        ...quotaErrors.slice(0, 10).map(item => `${item.model}, токен ${item.keyIndex + 1}: ${getGeminiModelErrorText(item.error)}`)
+                    ].join('\n');
+
+                    console.log(`${stageLabel}: восстановлена работа после повторных попыток; модель ${model}, токен ${keyIndex + 1}/${apiKeys.length}.`);
+                    details.recordNotice(chatId, {
+                        code: 'AI_MODEL_FALLBACK',
+                        title: 'Gemini успешно обошёл ошибку дополнительного исследования',
+                        message: `${stageLabel} успешно завершено после повторных попыток.\n\nМодель: ${model}\nТокен: ${keyIndex + 1}/${apiKeys.length}\n\nПредыдущие ошибки:\n${previousErrors}`,
+                        model,
+                        metadata: {
+                            stage: stageLabel,
+                            attemptedModelErrors: modelErrors.length,
+                            attemptedQuotaErrors: quotaErrors.length,
+                            successfulKeyIndex: keyIndex,
+                            successfulModelIndex: modelIndex
+                        }
+                    });
+                }
+
+                return { response, model, modelIndex, keyIndex };
+            } catch (error) {
+                lastError = error;
+
+                if (isGeminiModelRetryError(error)) {
+                    modelErrors.push({ model, error });
+                    console.error(`${stageLabel}: модель ${model} недоступна (${getGeminiModelErrorText(error)}). Переключаюсь на следующую модель.`);
+                    moveToNextModel = true;
+                    break;
+                }
+
+                if (isGeminiQuotaError(error)) {
+                    quotaErrors.push({ model, keyIndex, error });
+                    objectLink.aiCurrentKeyIndex = (keyIndex + 1) % apiKeys.length;
+                    writeUpdatesToFile(objectLink, chatId);
+                    console.error(`${stageLabel}: квота/лимит для модели ${model}, токен ${keyIndex + 1}/${apiKeys.length}. Пробую следующий токен.`);
+                    continue;
+                }
+
+                throw error;
+            }
+        }
+
+        // После ошибки модели не тратим остальные токены на заведомо недоступную модель.
+        if (moveToNextModel) continue;
+    }
+
+    const triedErrors = [
+        ...modelErrors.map(item => `${item.model}: ${getGeminiModelErrorText(item.error)}`),
+        ...quotaErrors.map(item => `${item.model}, токен ${item.keyIndex + 1}: ${getGeminiModelErrorText(item.error)}`)
+    ];
+    const failure = new Error(
+        `${stageLabel}: после перебора ${GEMINI_MODELS.length} моделей и ${apiKeys.length} токенов не удалось получить ответ. ` +
+        `Последняя ошибка: ${getGeminiModelErrorText(lastError || new Error('неизвестная ошибка'))}. ` +
+        `Попытки: ${triedErrors.slice(0, 12).join(' | ')}`
+    );
+    if (lastError) {
+        failure.status = lastError.status;
+        failure.geminiCode = lastError.geminiCode;
+        failure.code = lastError.code;
+        failure.isTimeout = lastError.isTimeout;
+        failure.timeoutMs = lastError.timeoutMs;
+        failure.model = lastError.model;
+    }
+    failure.fallbackExhausted = true;
+    failure.modelErrors = modelErrors.length;
+    failure.quotaErrors = quotaErrors.length;
+    throw failure;
 };
 
 const testGeminiApiKey = async apiKey => {
@@ -1045,6 +1553,7 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
 
     if (!apiKeys.length || !objectLink.aiFilterEnabled || !ads.length) return ads;
 
+    const usePhotoResearch = getAiPhotoCheckEnabled(objectLink);
     const aiAds = ads.map((ad, index) => ({
         id: `ID_${index + 1}`,
         title: String(ad.title || ''),
@@ -1053,11 +1562,11 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
         category: String(ad.categoryTxt || ''),
         region: String(ad.stateTxt || ''),
         city: String(ad.townTxt || ''),
-        attributes: Array.isArray(ad.attributes)
-            ? ad.attributes
-            : [],
+        attributes: Array.isArray(ad.attributes) ? ad.attributes : [],
         link: String(ad.link || '')
     }));
+
+    const originalAdById = new Map(aiAds.map((item, index) => [item.id, ads[index]]));
 
     let startKeyIndex = Number.isInteger(objectLink.aiCurrentKeyIndex) ? objectLink.aiCurrentKeyIndex : 0;
     startKeyIndex = ((startKeyIndex % apiKeys.length) + apiKeys.length) % apiKeys.length;
@@ -1076,10 +1585,28 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
         for (let keyAttempt = 0; keyAttempt < apiKeys.length; keyAttempt++) {
             const keyIndex = (startKeyIndex + keyAttempt) % apiKeys.length;
 
-
             try {
-                const decisions = await callGemini(apiKeys[keyIndex], getAiPrompt(objectLink), aiAds, model);
-                const decisionsById = new Map(decisions.map(decision => [decision.id, decision]));
+                // Когда настройка выключена, выполняется старый одиночный запрос без фото и без дополнительного исследования.
+                const firstResponse = await callGemini(
+                    apiKeys[keyIndex],
+                    getAiPrompt(objectLink),
+                    aiAds,
+                    model,
+                    { mode: usePhotoResearch ? 'triage' : 'standard' }
+                );
+
+                const firstDecisions = usePhotoResearch ? firstResponse.decisions : firstResponse;
+                const researchIds = usePhotoResearch
+                    ? [...new Set(firstResponse.additionalResearch)].filter(id => originalAdById.has(id))
+                    : [];
+                const researchIdSet = new Set(researchIds);
+                const finalDecisionsById = new Map(
+                    firstDecisions
+                        .filter(decision => !researchIdSet.has(decision.id))
+                        .map(decision => [decision.id, decision])
+                );
+                const researchErrorsById = new Map();
+                const researchModelById = new Map();
 
                 objectLink.aiCurrentKeyIndex = keyIndex;
                 objectLink.aiCurrentModelIndex = modelIndex;
@@ -1104,8 +1631,95 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
                     });
                 }
 
+                // Второй этап запускается только по ID из additionalResearch и максимум один раз для каждого объявления.
+                // Одно объявление на вызов позволяет передать до 8 фотографий, не превышая лимит размера inline-запроса.
+                for (let offset = 0; offset < researchIds.length; offset += MAX_AI_RESEARCH_ADS_PER_REQUEST) {
+                    const researchChunk = aiAds.filter(item =>
+                        researchIds.slice(offset, offset + MAX_AI_RESEARCH_ADS_PER_REQUEST).includes(item.id)
+                    );
+                    if (!researchChunk.length) continue;
+
+                    const photosByAd = {};
+                    const requestedPhotoCounts = {};
+                    const unavailableImageIds = new Set();
+
+                    if (usePhotoResearch) {
+                        for (const item of researchChunk) {
+                            const photoResult = await prepareAiPhotosForAd(originalAdById.get(item.id), item.id);
+                            photosByAd[item.id] = photoResult.photos.map(photo => ({
+                                buffer: photo.buffer,
+                                mimeType: photo.mimeType
+                            }));
+                            requestedPhotoCounts[item.id] = photoResult.requestedCount;
+                            if (!photoResult.photos.length) unavailableImageIds.add(item.id);
+                        }
+                    }
+
+                    const hasInlineImages = Object.values(photosByAd).some(photos => photos.length > 0);
+                    let researchModel = model;
+
+                    try {
+                        const researchResult = await callGeminiWithFallback({
+                            apiKeys,
+                            objectLink,
+                            chatId,
+                            prompt: getAiPrompt(objectLink),
+                            ads: researchChunk,
+                            options: { mode: 'finalResearch', photosByAd, requestedPhotoCounts, unavailableImageIds, hasInlineImages },
+                            startModelIndex: modelIndex,
+                            startKeyIndex: keyIndex,
+                            stageLabel: 'Дополнительное исследование'
+                        });
+
+                        researchModel = researchResult.model;
+                        const finalResearchDecisions = researchResult.response;
+                        const allowedResearchIds = new Set(researchChunk.map(item => item.id));
+                        for (const decision of finalResearchDecisions) {
+                            if (allowedResearchIds.has(decision.id)) {
+                                finalDecisionsById.set(decision.id, decision);
+                                researchModelById.set(decision.id, researchModel);
+                            }
+                        }
+
+                        for (const item of researchChunk) {
+                            if (!finalDecisionsById.has(item.id)) {
+                                researchErrorsById.set(item.id, {
+                                    message: 'Gemini не вернул финальное решение после дополнительного исследования',
+                                    code: 'AI_MISSING_DECISION',
+                                    model: researchModel
+                                });
+                            }
+                        }
+                    } catch (researchError) {
+                        const message = `Ошибка дополнительного исследования: ${String(researchError.message || researchError).replace(/\s+/g, ' ').slice(0, 180)}`;
+                        console.error(`Ошибка дополнительного исследования Gemini (${researchModel}, токен ${keyIndex + 1}):`, researchError.message);
+                        for (const item of researchChunk) {
+                            researchErrorsById.set(item.id, {
+                                message,
+                                code: details.classifyError(researchError),
+                                error: researchError,
+                                model: researchError.model || researchModel
+                            });
+                        }
+                    }
+                }
+
                 return ads.map((ad, index) => {
-                    const decision = decisionsById.get(`ID_${index + 1}`);
+                    const id = `ID_${index + 1}`;
+                    const decision = finalDecisionsById.get(id);
+                    const researchError = researchErrorsById.get(id);
+
+                    if (researchError) {
+                        return {
+                            ...ad,
+                            aiMark: '⚠️',
+                            aiReason: researchError.message,
+                            aiError: true,
+                            aiErrorCode: researchError.code,
+                            aiKeep: null,
+                            aiModel: researchError.model || model
+                        };
+                    }
 
                     return {
                         ...ad,
@@ -1116,7 +1730,7 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
                         aiError: !decision,
                         aiErrorCode: decision ? '' : 'AI_MISSING_DECISION',
                         aiKeep: decision ? decision.keep : null,
-                        aiModel: model
+                        aiModel: researchModelById.get(id) || model
                     };
                 });
             } catch (error) {
@@ -1135,7 +1749,6 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
                     writeUpdatesToFile(objectLink, chatId);
 
                     console.log(`Лимит Gemini: модель ${model}, токен ${keyIndex + 1}/${apiKeys.length}. Переключаюсь на следующий токен.`);
-
                     continue;
                 }
 
