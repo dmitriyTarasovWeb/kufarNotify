@@ -168,7 +168,9 @@ const GEMINI_MODELS = [
     'gemini-3.8-flash',
     'gemini-3.7-flash',
     'gemini-3.6-flash',
-    'gemini-3-flash-preview'
+    'gemini-3-flash-preview',
+    'gemini-4-argon',
+    'gemini-3.1-pro-preview', 
 ];
 
 function parseArr(arr) {
@@ -866,7 +868,7 @@ const sendAiPanel = (chatId, objectLink, messageId) => {
 
 const sendAiWeeklyReport = async chatId => {
     try {
-        const report = details.createWeeklyReportLink(chatId);
+        const report = await details.createWeeklyReportLink(chatId);
         const summary = report.summary;
         await bot.sendMessage(
             chatId,
@@ -1641,7 +1643,9 @@ async function sendNotification() {
                             }
 
                             errorGroups.get(errorCode).push(ad);
-                            // continue;
+                            // Ошибки регистрируем одной компактной записью на группу ниже.
+                            // Не создаём сначала отдельный отчёт на каждое объявление.
+                            continue;
                         }
 
                         details.recordAdOutcome(

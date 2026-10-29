@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
 
 const EVENT_TYPES = new Set(['accepted', 'rejected', 'error', 'notice']);
 
@@ -33,142 +34,180 @@ let publicBaseUrl = '';
 let reportTimezone = 'Europe/Minsk';
 const eventsByPublicId = new Map();
 const eventsByChatId = new Map();
+const errorEventsById = new Map();
 const weeklyReportTokens = new Map();
+const weeklyReportsByChatId = new Map();
+const weeklyReportJobs = new Map();
+const lastMemoryPruneByChat = new Map();
+const lastJournalCompactionByChat = new Map();
+const journalCompactionsInProgress = new Set();
+const journalCompactionQueue = [];
+let activeJournalCompactionWorker = false;
+
 const WEEKLY_REPORT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const WEEKLY_REPORT_REBUILD_INTERVAL_MS = 10 * 60 * 1000;
+const MAX_WEEKLY_REPORT_CACHE_SIZE = 250;
+const MAX_WEEKLY_REPORT_DETAIL_EVENTS = 150;
+const MAX_ERROR_REPORT_BATCH_ADS = 50;
+const MAX_WEEKLY_REPORT_WORKERS = 2;
+const MAX_PENDING_WEEKLY_REPORT_JOBS = 50;
 const ERROR_REPORT_TTL_MS = 48 * 60 * 60 * 1000;
 const ERROR_REPORT_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
+const MEMORY_EVENT_RETENTION_MS = 10 * 24 * 60 * 60 * 1000;
+const REPORT_SNAPSHOT_WINDOW_MS = 9 * 24 * 60 * 60 * 1000;
+const MAX_WEEKLY_EVENT_MESSAGE = 1200;
+const MAX_JOURNAL_FILE_BYTES = 20 * 1024 * 1024;
 
 let errorReportCleanupTimer = null;
+let activeWeeklyReportWorkers = 0;
+const weeklyReportWorkerQueue = [];
 
+let cachedDatePartsFormatter = null;
+let cachedDateTimeFormatter = null;
+let cachedReportTimezone = '';
 
 const toText = (value, maxLength = 10000) => String(value ?? '').replace(/\u0000/g, '').slice(0, maxLength);
 const safeFilePart = value => String(value).replace(/[^\d-]/g, '_');
-function isErrorReportExpired(event, now = Date.now()) {
-    if (!event || event.type !== 'error') return false;
-    if (event.reportExpired === true) return true;
-
-    const timestamp = Date.parse(event.timestamp);
-
-    return Number.isFinite(timestamp)
-        && now - timestamp >= ERROR_REPORT_TTL_MS;
-}
-
-function redactExpiredErrorReport(event) {
-    if (!event || event.type !== 'error') return false;
-
-    const hasDetails =
-        event.reportExpired !== true ||
-        Boolean(
-            event.title ||
-            event.message ||
-            event.model ||
-            event.ad ||
-            event.metadata
-        );
-
-    if (!hasDetails) return false;
-
-    // Сохраняем дату, тип и код ошибки для недельной статистики.
-    // Подробности, относящиеся к HTML-отчёту, удаляем.
-    event.reportExpired = true;
-    event.title = '';
-    event.message = '';
-    event.model = '';
-    event.ad = null;
-    event.metadata = null;
-
-    return true;
-}
-
-function persistExpiredReportDetails(chatId, expiredEvents) {
-    if (!expiredEvents.length) return;
-
-    const filePath = path.join(
-        reportDirectory,
-        `${safeFilePart(chatId)}.jsonl`
-    );
-
-    try {
-        if (!fs.existsSync(filePath)) return;
-
-        const replacements = new Map(
-            expiredEvents.map(event => [
-                String(event.id),
-                JSON.stringify(event)
-            ])
-        );
-
-        const content = fs.readFileSync(filePath, 'utf8');
-        let changed = false;
-
-        // Обновляем только истёкшие записи, остальные строки журнала
-        // оставляем без изменений.
-        const updatedLines = content.split('\n').map(line => {
-            if (!line.trim()) return line;
-
-            try {
-                const savedEvent = JSON.parse(line);
-                const replacement = replacements.get(
-                    String(savedEvent.id)
-                );
-
-                if (replacement !== undefined) {
-                    if (line !== replacement) changed = true;
-                    return replacement;
-                }
-            } catch (_) {
-                // Не изменяем строки, которые не удалось разобрать.
-            }
-
-            return line;
-        });
-
-        if (changed) {
-            fs.writeFileSync(
-                filePath,
-                updatedLines.join('\n'),
-                'utf8'
-            );
-        }
-    } catch (error) {
-        console.error(
-            'Не удалось удалить подробности истёкших AI-отчётов:',
-            error.message
-        );
-    }
-}
-
-function cleanupExpiredErrorReports() {
-    if (!configured) return;
-
-    const now = Date.now();
-
-    for (const [chatId, events] of eventsByChatId.entries()) {
-        const expiredEvents = [];
-
-        for (const event of events) {
-            if (!isErrorReportExpired(event, now)) continue;
-
-            if (redactExpiredErrorReport(event)) {
-                expiredEvents.push(event);
-            }
-
-            if (event.publicId) {
-                eventsByPublicId.delete(String(event.publicId));
-            }
-        }
-
-        if (expiredEvents.length) {
-            persistExpiredReportDetails(chatId, expiredEvents);
-        }
-    }
-}
 const escapeHtml = value => String(value ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+
+function parseJournalRecord(line, chatId, cutoff, now) {
+    if (!line || !line.trim()) return { event: null, older: false, expired: false };
+    let event;
+    try {
+        event = JSON.parse(line);
+    } catch (_) {
+        return { event: null, older: false, expired: false };
+    }
+    if (!event || !event.publicId || !event.timestamp) return { event: null, older: false, expired: false };
+    const timestamp = Date.parse(event.timestamp);
+    if (!Number.isFinite(timestamp)) return { event: null, older: false, expired: false };
+    if (timestamp < cutoff) return { event: null, older: true, expired: false };
+    event.chatId = String(event.chatId || chatId);
+    const expired = event.type === 'error' && isErrorReportExpired(event, now);
+    if (expired) redactExpiredErrorReport(event);
+    return { event, older: false, expired };
+}
+
+function readRecentJournalRecordsSync(filePath, chatId, cutoff, now = Date.now()) {
+    const eventsReverse = [];
+    const expiredEvents = [];
+    let hasOlderHistory = false;
+    let stop = false;
+    let position = 0;
+    let fileSize = 0;
+    let fd;
+
+    try {
+        fd = fs.openSync(filePath, 'r');
+        fileSize = fs.fstatSync(fd).size;
+        position = fileSize;
+        let pending = Buffer.alloc(0);
+        const chunkSize = 64 * 1024;
+
+        while (position > 0 && !stop) {
+            const length = Math.min(chunkSize, position);
+            position -= length;
+            const chunk = Buffer.allocUnsafe(length);
+            const bytesRead = fs.readSync(fd, chunk, 0, length, position);
+            const data = Buffer.concat([chunk.subarray(0, bytesRead), pending]);
+            let lineEnd = data.length;
+
+            for (let i = data.length - 1; i >= 0; i--) {
+                if (data[i] !== 10) continue;
+                const line = data.subarray(i + 1, lineEnd).toString('utf8');
+                lineEnd = i;
+                const parsed = parseJournalRecord(line, chatId, cutoff, now);
+                if (parsed.older) {
+                    hasOlderHistory = true;
+                    stop = true;
+                    break;
+                }
+                if (parsed.event) {
+                    eventsReverse.push(parsed.event);
+                    if (parsed.expired) expiredEvents.push(parsed.event);
+                }
+            }
+            pending = data.subarray(0, lineEnd);
+        }
+
+        if (!stop && pending.length) {
+            const parsed = parseJournalRecord(pending.toString('utf8'), chatId, cutoff, now);
+            if (parsed.older) hasOlderHistory = true;
+            else if (parsed.event) {
+                eventsReverse.push(parsed.event);
+                if (parsed.expired) expiredEvents.push(parsed.event);
+            }
+        }
+    } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+    }
+
+    eventsReverse.reverse();
+    return { events: eventsReverse, expiredEvents, hasOlderHistory, fileSize };
+}
+
+async function readRecentJournalRecordsAsync(filePath, chatId, cutoff, now = Date.now()) {
+    const eventsReverse = [];
+    const expiredEvents = [];
+    let hasOlderHistory = false;
+    let stop = false;
+    let fileSize = 0;
+    let handle;
+
+    try {
+        handle = await fs.promises.open(filePath, 'r');
+        const stat = await handle.stat();
+        fileSize = stat.size;
+        let position = fileSize;
+        let pending = Buffer.alloc(0);
+        const chunkSize = 64 * 1024;
+        const chunkBuffer = Buffer.allocUnsafe(chunkSize);
+
+        while (position > 0 && !stop) {
+            const length = Math.min(chunkSize, position);
+            position -= length;
+            const { bytesRead } = await handle.read(chunkBuffer, 0, length, position);
+            const data = Buffer.concat([chunkBuffer.subarray(0, bytesRead), pending]);
+            let lineEnd = data.length;
+
+            for (let i = data.length - 1; i >= 0; i--) {
+                if (data[i] !== 10) continue;
+                const line = data.subarray(i + 1, lineEnd).toString('utf8');
+                lineEnd = i;
+                const parsed = parseJournalRecord(line, chatId, cutoff, now);
+                if (parsed.older) {
+                    hasOlderHistory = true;
+                    stop = true;
+                    break;
+                }
+                if (parsed.event) {
+                    eventsReverse.push(parsed.event);
+                    if (parsed.expired) expiredEvents.push(parsed.event);
+                }
+            }
+            pending = data.subarray(0, lineEnd);
+        }
+
+        if (!stop && pending.length) {
+            const parsed = parseJournalRecord(pending.toString('utf8'), chatId, cutoff, now);
+            if (parsed.older) hasOlderHistory = true;
+            else if (parsed.event) {
+                eventsReverse.push(parsed.event);
+                if (parsed.expired) expiredEvents.push(parsed.event);
+            }
+        }
+    } finally {
+        if (handle) await handle.close();
+    }
+
+    eventsReverse.reverse();
+    return { events: eventsReverse, expiredEvents, hasOlderHistory, fileSize };
+}
 
 function initialize(options = {}) {
     const root = options.directoryPath || __dirname;
@@ -178,52 +217,58 @@ function initialize(options = {}) {
         options.baseUrl || process.env.AI_REPORT_BASE_URL || process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || ''
     ).trim().replace(/\/+$/, '');
 
+    cachedDatePartsFormatter = null;
+    cachedDateTimeFormatter = null;
+    cachedReportTimezone = reportTimezone;
+
     fs.mkdirSync(reportDirectory, { recursive: true });
     eventsByPublicId.clear();
     eventsByChatId.clear();
+    errorEventsById.clear();
+
+    const now = Date.now();
+    const memoryCutoff = now - MEMORY_EVENT_RETENTION_MS;
+    const chatsToCompact = [];
 
     for (const filename of fs.readdirSync(reportDirectory)) {
         if (!/^[-\d]+\.jsonl$/.test(filename)) continue;
         const chatId = filename.slice(0, -'.jsonl'.length);
         const filePath = path.join(reportDirectory, filename);
-        let content;
         try {
-            content = fs.readFileSync(filePath, 'utf8');
+            // Журналы дописываются в конец. Читаем с конца до границы хранения,
+            // не загружая старые годы истории целиком в память.
+            recoverPendingJournal(filePath);
+            const recent = readRecentJournalRecordsSync(filePath, chatId, memoryCutoff, now);
+            const userEvents = recent.events;
+            for (const event of userEvents) {
+                if (event.type !== 'error' || event.reportExpired) continue;
+                errorEventsById.set(String(event.id), event);
+                if (!(event.metadata && event.metadata.batchMember)) {
+                    eventsByPublicId.set(String(event.publicId), event);
+                }
+            }
+            eventsByChatId.set(String(chatId), userEvents);
+            if (recent.expiredEvents.length || recent.hasOlderHistory || recent.fileSize > MAX_JOURNAL_FILE_BYTES) {
+                chatsToCompact.push({ chatId, force: Boolean(recent.expiredEvents.length || recent.hasOlderHistory) });
+            }
         } catch (error) {
             console.error('Не удалось прочитать AI-журнал:', filename, error.message);
             continue;
         }
-
-        const userEvents = [];
-        for (const line of content.split('\n')) {
-            if (!line.trim()) continue;
-            try {
-                const event = JSON.parse(line);
-                if (!event || !event.publicId || !event.timestamp) continue;
-                event.chatId = String(event.chatId || chatId);
-                userEvents.push(event);
-                eventsByPublicId.set(String(event.publicId), event);
-            } catch (error) {
-                console.error('Пропущена повреждённая запись AI-журнала:', filename, error.message);
-            }
-        }
-        eventsByChatId.set(String(chatId), userEvents);
     }
 
-        configured = true;
-
-    cleanupExpiredErrorReports();
+    configured = true;
 
     if (!errorReportCleanupTimer) {
         errorReportCleanupTimer = setInterval(
             cleanupExpiredErrorReports,
             ERROR_REPORT_CLEANUP_INTERVAL_MS
         );
-
-        if (typeof errorReportCleanupTimer.unref === 'function') {
-            errorReportCleanupTimer.unref();
-        }
+        if (typeof errorReportCleanupTimer.unref === 'function') errorReportCleanupTimer.unref();
     }
+
+    // Компактация журналов выполняется в отдельном worker thread.
+    for (const item of chatsToCompact) scheduleJournalCompaction(item.chatId, item.force);
 }
 
 function ensureInitialized() {
@@ -231,13 +276,12 @@ function ensureInitialized() {
     initialize({ directoryPath: process.env.AI_REPORT_DIR || path.join(__dirname, 'data') });
 }
 
-function appendEvent(chatId, payload = {}) {
-    ensureInitialized();
+function createEvent(chatId, payload = {}) {
     const normalizedChatId = String(chatId);
     if (!/^[-\d]+$/.test(normalizedChatId)) throw new Error('Некорректный Telegram chat ID');
 
     const type = EVENT_TYPES.has(payload.type) ? payload.type : 'error';
-    const event = {
+    return {
         id: crypto.randomUUID(),
         publicId: crypto.randomBytes(20).toString('hex'),
         chatId: normalizedChatId,
@@ -261,19 +305,152 @@ function appendEvent(chatId, payload = {}) {
         } : null,
         metadata: payload.metadata && typeof payload.metadata === 'object' ? payload.metadata : null
     };
+}
 
-    const logPath = path.join(reportDirectory, `${safeFilePart(normalizedChatId)}.jsonl`);
-    try {
-        fs.appendFileSync(logPath, `${JSON.stringify(event)}\n`, 'utf8');
-    } catch (error) {
-        console.error('Не удалось сохранить AI-журнал:', error.message);
-        return null;
+function indexEvent(event) {
+    const chatId = String(event.chatId);
+    if (!eventsByChatId.has(chatId)) eventsByChatId.set(chatId, []);
+    eventsByChatId.get(chatId).push(event);
+
+    if (event.type === 'error') {
+        const expired = isErrorReportExpired(event);
+        if (!expired) {
+            errorEventsById.set(String(event.id), event);
+            if (!(event.metadata && event.metadata.batchMember)) {
+                eventsByPublicId.set(String(event.publicId), event);
+            }
+        }
     }
 
-    eventsByPublicId.set(event.publicId, event);
-    if (!eventsByChatId.has(normalizedChatId)) eventsByChatId.set(normalizedChatId, []);
-    eventsByChatId.get(normalizedChatId).push(event);
-    return event;
+    const now = Date.now();
+    const lastPrune = lastMemoryPruneByChat.get(chatId) || 0;
+    if (now - lastPrune >= 30 * 60 * 1000) {
+        pruneOldEventsForChat(chatId, now);
+        lastMemoryPruneByChat.set(chatId, now);
+        try {
+            const logPath = path.join(reportDirectory, `${safeFilePart(chatId)}.jsonl`);
+            if (fs.existsSync(logPath) && fs.statSync(logPath).size > MAX_JOURNAL_FILE_BYTES) {
+                scheduleJournalCompaction(chatId);
+            }
+        } catch (error) {
+            console.error('Не удалось проверить размер журнала AI:', error.message);
+        }
+    }
+}
+
+function appendEvents(chatId, payloads) {
+    ensureInitialized();
+    const normalizedChatId = String(chatId);
+    if (!Array.isArray(payloads) || payloads.length === 0) return [];
+
+    const events = payloads.map(payload => createEvent(normalizedChatId, payload));
+    const logPath = path.join(reportDirectory, `${safeFilePart(normalizedChatId)}.jsonl`);
+    const targetPath = journalCompactionsInProgress.has(normalizedChatId) ? `${logPath}.pending` : logPath;
+    try {
+        // Одна запись на диск вместо отдельного синхронного обращения для каждого события.
+        fs.appendFileSync(targetPath, `${events.map(event => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+    } catch (error) {
+        console.error('Не удалось сохранить AI-журнал:', error.message);
+        return [];
+    }
+
+    for (const event of events) indexEvent(event);
+    return events;
+}
+
+function appendEvent(chatId, payload = {}) {
+    const events = appendEvents(chatId, [payload]);
+    return events[0] || null;
+}
+
+function pruneOldEventsForChat(chatId, now = Date.now()) {
+    const key = String(chatId);
+    const events = eventsByChatId.get(key);
+    if (!events || !events.length) return;
+
+    const cutoff = now - MEMORY_EVENT_RETENTION_MS;
+    const kept = [];
+    for (const event of events) {
+        const timestamp = Date.parse(event.timestamp);
+        if (Number.isFinite(timestamp) && timestamp >= cutoff) {
+            kept.push(event);
+            continue;
+        }
+        if (event.publicId) eventsByPublicId.delete(String(event.publicId));
+        if (event.id) errorEventsById.delete(String(event.id));
+    }
+    eventsByChatId.set(key, kept);
+}
+
+
+function isErrorReportExpired(event, now = Date.now()) {
+    if (!event || event.type !== 'error') return false;
+    if (event.reportExpired === true) return true;
+    const timestamp = Date.parse(event.timestamp);
+    return Number.isFinite(timestamp) && now - timestamp >= ERROR_REPORT_TTL_MS;
+}
+
+function redactExpiredErrorReport(event) {
+    if (!event || event.type !== 'error') return false;
+
+    const originalMetadata = event.metadata && typeof event.metadata === 'object'
+        ? event.metadata
+        : null;
+    const compactStats = originalMetadata && originalMetadata.compactBatch
+        ? {
+            compactBatch: true,
+            batchSize: Number(originalMetadata.batchSize) || 1,
+            errorCodeCounts: originalMetadata.errorCodeCounts || { [event.code || 'AI_UNKNOWN']: Number(originalMetadata.batchSize) || 1 }
+        }
+        : originalMetadata && originalMetadata.batchError
+            ? { batchError: true, batchSize: Number(originalMetadata.batchSize) || 1 }
+            : originalMetadata && originalMetadata.batchMember
+                ? { batchMember: true }
+                : null;
+    const hasDetailedMetadata = Boolean(originalMetadata && (
+        originalMetadata.batchAds || originalMetadata.message || originalMetadata.stack ||
+        Object.keys(originalMetadata).some(key => !['compactBatch', 'batchSize', 'errorCodeCounts', 'batchError', 'batchMember'].includes(key))
+    ));
+
+    if (event.reportExpired === true && !event.title && !event.message && !event.model && !event.ad && !hasDetailedMetadata) {
+        return false;
+    }
+
+    // Сохраняем только минимальные агрегаты для статистики, но удаляем описания
+    // объявлений и другие подробности отчёта.
+    event.reportExpired = true;
+    event.title = '';
+    event.message = '';
+    event.model = '';
+    event.ad = null;
+    event.metadata = compactStats;
+    return true;
+}
+
+function persistExpiredReportDetails(chatId, expiredEvents) {
+    if (!expiredEvents || !expiredEvents.length) return;
+    scheduleJournalCompaction(chatId, true);
+}
+
+function cleanupExpiredErrorReports() {
+    if (!configured) return;
+    const now = Date.now();
+    const expiredByChat = new Map();
+
+    for (const [id, event] of errorEventsById.entries()) {
+        if (!isErrorReportExpired(event, now)) continue;
+        if (redactExpiredErrorReport(event)) {
+            const chatId = String(event.chatId);
+            if (!expiredByChat.has(chatId)) expiredByChat.set(chatId, []);
+            expiredByChat.get(chatId).push(event);
+        }
+        errorEventsById.delete(id);
+        if (event.publicId) eventsByPublicId.delete(String(event.publicId));
+    }
+
+    for (const [chatId, events] of expiredByChat.entries()) {
+        persistExpiredReportDetails(chatId, events);
+    }
 }
 
 function classifyError(error) {
@@ -327,74 +504,53 @@ function recordAdOutcome(chatId, ad, model) {
     return event;
 }
 
+
 function recordBatchError(chatId, ads, model, code) {
     ensureInitialized();
-
-    const batch = Array.isArray(ads)
-        ? ads.filter(ad => ad && (ad.aiError || ad.aiMark === '⚠️'))
-        : [];
-
+    const batch = Array.isArray(ads) ? ads.filter(ad => ad && (ad.aiError || ad.aiMark === '⚠️')) : [];
     if (!batch.length) return null;
 
-    const errorCode = code
-        || batch[0].aiErrorCode
-        || classifyError(batch[0].aiReason || 'AI error');
+    const errorCode = code || batch[0].aiErrorCode || classifyError(batch[0].aiReason || 'AI error');
+    const errorCodeCounts = {};
+    for (const ad of batch) {
+        const itemCode = toText(ad.aiErrorCode || errorCode, 80);
+        errorCodeCounts[itemCode] = (errorCodeCounts[itemCode] || 0) + 1;
+    }
 
-    const batchAds = batch.map(ad => ({
+    // Сохраняем ограниченное число примеров. Счётчики учитывают всю пачку.
+    const batchAds = batch.slice(0, MAX_ERROR_REPORT_BATCH_ADS).map(ad => ({
         id: toText(ad.id || '', 100),
-        title: toText(ad.title || 'Без названия', 600),
-        description: toText(ad.description || '', 2500),
-        link: toText(ad.link || '', 1500),
-        category: toText(ad.categoryTxt || '', 300),
-        region: toText(ad.stateTxt || '', 200),
-        city: toText(ad.townTxt || '', 200),
-        priceByn: Number.isFinite(Number(ad.priceByn))
-            ? Number(ad.priceByn)
-            : null,
-        reason: toText(ad.aiReason || '', 6000),
+        title: toText(ad.title || 'Без названия', 300),
+        description: toText(ad.description || '', 500),
+        link: toText(ad.link || '', 1000),
+        category: toText(ad.categoryTxt || '', 200),
+        region: toText(ad.stateTxt || '', 120),
+        city: toText(ad.townTxt || '', 120),
+        priceByn: Number.isFinite(Number(ad.priceByn)) ? Number(ad.priceByn) : null,
+        reason: toText(ad.aiReason || '', 500),
         code: toText(ad.aiErrorCode || errorCode, 80)
     }));
-
     const firstAd = batch[0];
-
     const report = appendEvent(chatId, {
         type: 'error',
         code: errorCode,
         title: `Ошибка AI в пачке (${batch.length} объявлений)`,
-        message: firstAd.aiReason
-            || `Одна ошибка AI затронула ${batch.length} объявлений.`,
+        message: toText(firstAd.aiReason || `Одна ошибка AI затронула ${batch.length} объявлений.`, MAX_WEEKLY_EVENT_MESSAGE),
         model: model || firstAd.aiModel || '',
         ad: firstAd,
         metadata: {
             batchError: true,
+            compactBatch: true,
             batchSize: batch.length,
-            batchAds
+            batchAds,
+            truncatedBatchAds: batch.length > batchAds.length,
+            errorCodeCounts
         }
     });
 
-    if (!report) return null;
-
-    for (let i = 1; i < batch.length; i++) {
-        const ad = batch[i];
-
-        appendEvent(chatId, {
-            type: 'error',
-            code: ad.aiErrorCode || errorCode,
-            title: `Ошибка AI: ${toText(ad.title || 'Без названия', 300)}`,
-            message: ad.aiReason || report.message,
-            model: ad.aiModel || model || '',
-            ad,
-            metadata: {
-                batchMember: true,
-                batchReportId: report.publicId
-            }
-        });
+    if (report) {
+        for (const ad of batch) ad.aiReportId = report.publicId;
     }
-
-    for (const ad of batch) {
-        ad.aiReportId = report.publicId;
-    }
-
     return report;
 }
 
@@ -413,21 +569,33 @@ function recordNotice(chatId, payload = {}) {
 function getReportUrl(chatId, publicId) {
     ensureInitialized();
     if (!publicBaseUrl || !publicId) return null;
-    const event = eventsByPublicId.get(String(publicId));
+    const event = getEvent(publicId);
     if (!event || String(event.chatId) !== String(chatId)) return null;
     return `${publicBaseUrl}/ai-report/${encodeURIComponent(String(publicId))}`;
 }
 
 function getReportButton(chatId, publicId) {
+    const event = getEvent(publicId);
+    if (!event || String(event.chatId) !== String(chatId)) return null;
     const url = getReportUrl(chatId, publicId);
     if (url) return { text: '📄 Подробный отчёт об ошибке', url };
-    if (publicId) return { text: '📄 Подробный отчёт об ошибке', callback_data: `ai_report_${String(publicId)}`.slice(0, 64) };
-    return null;
+    return { text: '📄 Подробный отчёт об ошибке', callback_data: `ai_report_${String(publicId)}`.slice(0, 64) };
 }
 
 function getEvent(publicId) {
     ensureInitialized();
-    return eventsByPublicId.get(String(publicId)) || null;
+    const key = String(publicId);
+    const event = eventsByPublicId.get(key);
+    if (!event) return null;
+    if (isErrorReportExpired(event)) {
+        redactExpiredErrorReport(event);
+        eventsByPublicId.delete(key);
+        errorEventsById.delete(String(event.id));
+        scheduleJournalCompaction(String(event.chatId), true);
+        return null;
+    }
+    if (event.metadata && event.metadata.batchMember) return null;
+    return event;
 }
 
 function getUserEvents(chatId) {
@@ -437,11 +605,15 @@ function getUserEvents(chatId) {
 
 function getDateParts(dateOrTimestamp) {
     const date = dateOrTimestamp instanceof Date ? dateOrTimestamp : new Date(dateOrTimestamp);
-    const parts = new Intl.DateTimeFormat('en-CA', {
-        timeZone: reportTimezone,
-        year: 'numeric', month: '2-digit', day: '2-digit',
-        weekday: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
-    }).formatToParts(date);
+    if (!cachedDatePartsFormatter || cachedReportTimezone !== reportTimezone) {
+        cachedDatePartsFormatter = new Intl.DateTimeFormat('en-CA', {
+            timeZone: reportTimezone,
+            year: 'numeric', month: '2-digit', day: '2-digit',
+            weekday: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+        });
+        cachedReportTimezone = reportTimezone;
+    }
+    const parts = cachedDatePartsFormatter.formatToParts(date);
     const mapped = Object.fromEntries(parts.filter(part => part.type !== 'literal').map(part => [part.type, part.value]));
     return {
         year: Number(mapped.year), month: Number(mapped.month), day: Number(mapped.day),
@@ -476,11 +648,15 @@ function formatDate(dateKey) {
 
 function formatDateTime(timestamp) {
     try {
-        return new Intl.DateTimeFormat('ru-RU', {
-            timeZone: reportTimezone,
-            day: '2-digit', month: '2-digit', year: 'numeric',
-            hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
-        }).format(new Date(timestamp));
+        if (!cachedDateTimeFormatter || cachedReportTimezone !== reportTimezone) {
+            cachedDateTimeFormatter = new Intl.DateTimeFormat('ru-RU', {
+                timeZone: reportTimezone,
+                day: '2-digit', month: '2-digit', year: 'numeric',
+                hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+            });
+            cachedReportTimezone = reportTimezone;
+        }
+        return cachedDateTimeFormatter.format(new Date(timestamp));
     } catch (_) {
         return new Date(timestamp).toLocaleString('ru-RU');
     }
@@ -491,12 +667,20 @@ function classifyForSummary(event) {
     return event.type;
 }
 
+function eventErrorWeight(event) {
+    if (event && event.type === 'error' && event.metadata && event.metadata.compactBatch) {
+        const count = Number(event.metadata.batchSize);
+        return Number.isFinite(count) && count > 0 ? Math.floor(count) : 1;
+    }
+    return 1;
+}
+
 function summarize(events) {
     const summary = { total: 0, accepted: 0, rejected: 0, errors: 0, notices: 0 };
     for (const event of events) {
         if (event.type === 'accepted') summary.accepted++;
         else if (event.type === 'rejected') summary.rejected++;
-        else if (event.type === 'error') summary.errors++;
+        else if (event.type === 'error') summary.errors += eventErrorWeight(event);
         else if (event.type === 'notice') summary.notices++;
     }
     summary.total = summary.accepted + summary.rejected + summary.errors;
@@ -516,7 +700,7 @@ function renderEventHtml(event) {
     const status = isError ? 'ОШИБКА' : (isNotice ? 'УВЕДОМЛЕНИЕ' : (event.type === 'rejected' ? 'ОТКЛОНЕНО AI' : 'ПРИНЯТО AI'));
     const badgeClass = isError ? 'red' : (isNotice ? 'blue' : (event.type === 'rejected' ? 'muted' : 'green'));
     const ad = event.ad || {};
-    const detailText = event.message || (ad.reason || 'Подробности не сохранены.');
+    const detailText = event.reportExpired ? 'Подробности удалены по истечении срока хранения (48 часов).' : String(event.message || ad.reason || 'Подробности не сохранены.').slice(0, MAX_WEEKLY_EVENT_MESSAGE);
     const safeLink = /^https?:\/\//i.test(ad.link || '') ? ad.link : '';
 
     return `<article class="event-card ${badgeClass}">
@@ -554,39 +738,17 @@ function renderSingleReportHtml(event) {
     const isError = event.type === 'error';
     const subtitle = `${isError ? 'Подробности ошибки AI' : event.type === 'notice' ? 'Информационное событие AI' : 'Событие AI'} · ${formatDateTime(event.timestamp)}`;
     const ad = event.ad || {};
-
-    const batchAds = event.metadata
-    && Array.isArray(event.metadata.batchAds)
-    ? event.metadata.batchAds
-    : [];
-
+    const allBatchAds = event.metadata && Array.isArray(event.metadata.batchAds) ? event.metadata.batchAds : [];
+    const batchAds = allBatchAds.slice(0, MAX_ERROR_REPORT_BATCH_ADS);
+    const batchSize = Number(event.metadata && event.metadata.batchSize) || allBatchAds.length;
+    const batchTruncated = Boolean(event.metadata && event.metadata.truncatedBatchAds) || batchSize > batchAds.length;
     const batchAdsSection = batchAds.length
-        ? `<section class="panel">
-            <div class="section-head">
-                <div>
-                    <h2>Объявления из этой пачки</h2>
-                    <p>Количество затронутых объявлений: ${batchAds.length}</p>
-                </div>
-            </div>
-            ${batchAds.map((item, index) => {
-                const safeLink = /^https?:\/\//i.test(String(item.link || ''))
-                    ? `<a class="ad-link"
-                        href="${escapeHtml(item.link)}"
-                        target="_blank"
-                        rel="noopener noreferrer">Открыть объявление ↗</a>`
-                    : '';
-
-                return `<article class="event-card red">
-                    <div class="event-top">
-                        <span>Объявление ${index + 1}</span>
-                        <span class="badge red">${escapeHtml(item.code || event.code || 'AI_UNKNOWN')}</span>
-                    </div>
-                    <h4>${escapeHtml(item.title || 'Без названия')}</h4>
-                    <div class="event-message">${escapeHtml(item.reason || event.message || 'Ошибка AI')}</div>
-                    ${safeLink}
-                </article>`;
-            }).join('')}
-        </section>`
+        ? `<section class="panel"><div class="section-head"><div><h2>Объявления из этой пачки</h2><p>Затронуто объявлений: ${batchSize}${batchTruncated ? ` · показаны первые ${batchAds.length}` : ''}</p></div></div>${batchAds.map((item, index) => {
+            const safeLink = /^https?:\/\//i.test(String(item.link || ''))
+                ? `<a class="ad-link" href="${escapeHtml(item.link)}" target="_blank" rel="noopener noreferrer">Открыть объявление ↗</a>`
+                : '';
+            return `<article class="event-card red"><div class="event-top"><span>Объявление ${index + 1}</span><span class="badge red">${escapeHtml(item.code || event.code || 'AI_UNKNOWN')}</span></div><h4>${escapeHtml(item.title || 'Без названия')}</h4><div class="event-message">${escapeHtml(item.reason || event.message || 'Ошибка AI')}</div>${safeLink}</article>`;
+        }).join('')}${batchTruncated ? '<div class="notice">Полный список не встроен в страницу, чтобы ограничить размер отчёта.</div>' : ''}</section>`
         : '';
     const statusLabel = isError ? 'Ошибка' : event.type === 'notice' ? 'Уведомление' : event.type === 'rejected' ? 'Отклонено' : 'Принято';
     const detail = event.message || ad.reason || 'Подробности не сохранены.';
@@ -598,30 +760,101 @@ function renderSingleReportHtml(event) {
     return htmlDocument(ad.title ? `Отчёт AI: ${ad.title}` : (event.title || 'Подробный отчёт AI'), subtitle, body);
 }
 
-function buildWeeklyReport(chatId) {
-    const allUserEvents = getUserEvents(chatId);
+function buildWeeklyReport(chatId, eventsOverride) {
+    const allUserEvents = Array.isArray(eventsOverride) ? eventsOverride : getUserEvents(chatId);
     const dateKeys = getLastSevenDateKeys();
     const includedDates = new Set(dateKeys);
-    const events = allUserEvents.filter(event => includedDates.has(getDateParts(event.timestamp).dateKey));
-    const total = summarize(events);
-    const dailyRows = dateKeys.map(dateKey => {
-        const dayEvents = events.filter(event => getDateParts(event.timestamp).dateKey === dateKey);
-        return { dateKey, events: dayEvents, summary: summarize(dayEvents) };
-    }).sort((a, b) => getWeekdayOrder(a.dateKey) - getWeekdayOrder(b.dateKey));
-
-    const hourTotals = Array.from({ length: 24 }, (_, hour) => ({ hour, accepted: 0, rejected: 0, errors: 0, notices: 0 }));
+    const makeSummary = () => ({ total: 0, accepted: 0, rejected: 0, errors: 0, notices: 0, successRate: 0 });
+    const makeHour = hour => ({ hour, accepted: 0, rejected: 0, errors: 0, notices: 0, detailRows: [] });
+    const dailyRowsByKey = new Map(dateKeys.map(dateKey => [dateKey, {
+        dateKey,
+        events: [],
+        summary: makeSummary(),
+        hours: Array.from({ length: 24 }, (_, hour) => makeHour(hour))
+    }]));
+    const total = makeSummary();
     const errorCounts = new Map();
-    for (const event of events) {
+    const detailRows = [];
+
+    // Один проход по событиям. Не фильтруем весь массив заново для каждого дня/часа
+    // и не создаём Intl.DateTimeFormat для каждого отдельного события.
+    for (const event of allUserEvents) {
+        // В старом формате одна ошибка пачки логировалась повторно: индивидуально,
+        // в batchError и в batchMember. Считаем индивидуальные события, исключая зеркала.
+        if (event.type === 'error' && event.metadata && !event.metadata.compactBatch
+            && (event.metadata.batchMember || event.metadata.batchError)) continue;
+
         const parts = getDateParts(event.timestamp);
-        const hour = hourTotals[parts.hour];
-        if (event.type === 'accepted') hour.accepted++;
-        else if (event.type === 'rejected') hour.rejected++;
-        else if (event.type === 'error') {
-            hour.errors++;
-            errorCounts.set(event.code || 'AI_UNKNOWN', (errorCounts.get(event.code || 'AI_UNKNOWN') || 0) + 1);
-        } else if (event.type === 'notice') hour.notices++;
+        if (!includedDates.has(parts.dateKey)) continue;
+        const day = dailyRowsByKey.get(parts.dateKey);
+        if (!day) continue;
+        const hour = day.hours[parts.hour];
+        const errorWeight = eventErrorWeight(event);
+        day.events.push(event);
+
+        if (event.type === 'accepted') {
+            total.accepted++;
+            day.summary.accepted++;
+            hour.accepted++;
+        } else if (event.type === 'rejected') {
+            total.rejected++;
+            day.summary.rejected++;
+            hour.rejected++;
+        } else if (event.type === 'error') {
+            total.errors += errorWeight;
+            day.summary.errors += errorWeight;
+            hour.errors += errorWeight;
+
+            const codeCounts = event.metadata && event.metadata.compactBatch && event.metadata.errorCodeCounts
+                ? event.metadata.errorCodeCounts
+                : { [event.code || 'AI_UNKNOWN']: errorWeight };
+            for (const [code, countValue] of Object.entries(codeCounts)) {
+                const count = Math.max(0, Number(countValue) || 0);
+                errorCounts.set(code || 'AI_UNKNOWN', (errorCounts.get(code || 'AI_UNKNOWN') || 0) + count);
+            }
+        } else if (event.type === 'notice') {
+            total.notices++;
+            day.summary.notices++;
+            hour.notices++;
+        }
+
+        if (event.type === 'error' || event.type === 'notice') {
+            detailRows.push({
+                event,
+                dateKey: parts.dateKey,
+                hour: parts.hour,
+                timestamp: Date.parse(event.timestamp) || 0
+            });
+        }
     }
 
+    total.total = total.accepted + total.rejected + total.errors;
+    total.successRate = total.total ? Math.round((total.accepted / total.total) * 100) : 0;
+    const dailyRows = dateKeys.map(dateKey => dailyRowsByKey.get(dateKey));
+    for (const day of dailyRows) {
+        day.summary.total = day.summary.accepted + day.summary.rejected + day.summary.errors;
+        day.summary.successRate = day.summary.total ? Math.round((day.summary.accepted / day.summary.total) * 100) : 0;
+    }
+
+    const allDetailCount = detailRows.length;
+    detailRows.sort((a, b) => b.timestamp - a.timestamp);
+    const visibleDetails = detailRows.slice(0, MAX_WEEKLY_REPORT_DETAIL_EVENTS);
+    for (const row of visibleDetails) {
+        dailyRowsByKey.get(row.dateKey).hours[row.hour].detailRows.push(row);
+    }
+    for (const day of dailyRows) {
+        for (const hour of day.hours) hour.detailRows.sort((a, b) => a.timestamp - b.timestamp);
+    }
+
+    const hourTotals = Array.from({ length: 24 }, (_, hour) => ({ hour, accepted: 0, rejected: 0, errors: 0, notices: 0 }));
+    for (const day of dailyRows) {
+        for (const hour of day.hours) {
+            hourTotals[hour.hour].accepted += hour.accepted;
+            hourTotals[hour.hour].rejected += hour.rejected;
+            hourTotals[hour.hour].errors += hour.errors;
+            hourTotals[hour.hour].notices += hour.notices;
+        }
+    }
     const bestDay = dailyRows.reduce((best, day) => !best || day.summary.accepted > best.summary.accepted ? day : best, null);
     const bestHour = hourTotals.reduce((best, hour) => !best || hour.accepted > best.accepted ? hour : best, null);
     const maxDailyActivity = Math.max(1, ...dailyRows.map(day => day.summary.total + day.summary.notices));
@@ -642,32 +875,30 @@ function buildWeeklyReport(chatId) {
 
     const dayDetails = dailyRows.map(day => {
         const s = day.summary;
-        const dayNameValue = dayName(day.dateKey);
-        const hourRows = Array.from({ length: 24 }, (_, hour) => {
-            const hourEvents = day.events.filter(event => getDateParts(event.timestamp).hour === hour);
-            const hs = summarize(hourEvents);
-            const notices = hourEvents.filter(event => event.type === 'notice').length;
-            const hourErrorsAndNotices = hourEvents.filter(event => event.type === 'error' || event.type === 'notice').sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
-            const eventsHtml = hourErrorsAndNotices.length
-                ? hourErrorsAndNotices.map(renderEventHtml).join('')
-                : '<div class="empty">В этот час ошибок и уведомлений не было.</div>';
-            return `<details class="hour"><summary><span class="hour-time">${String(hour).padStart(2, '0')}:00</span><span class="hour-counts"><span>✅ ${hs.accepted}</span><span>↘ ${hs.rejected}</span><span><span class="dot red"></span>${hs.errors}</span><span><span class="dot blue"></span>${notices}</span></span><span class="chev">⌄</span></summary><div class="hour-events">${eventsHtml}</div></details>`;
+        const hourRows = day.hours.map(hour => {
+            const eventsHtml = hour.detailRows.length
+                ? hour.detailRows.map(row => renderEventHtml(row.event)).join('')
+                : '<div class="empty">Подробных ошибок и уведомлений в этом часу нет либо они не входят в лимит отображения.</div>';
+            return `<details class="hour"><summary><span class="hour-time">${String(hour.hour).padStart(2, '0')}:00</span><span class="hour-counts"><span>✅ ${hour.accepted}</span><span>↘ ${hour.rejected}</span><span><span class="dot red"></span>${hour.errors}</span><span><span class="dot blue"></span>${hour.notices}</span></span><span class="chev">⌄</span></summary><div class="hour-events">${eventsHtml}</div></details>`;
         }).join('');
-        return `<details class="day"><summary class="day-summary"><span class="day-name">${escapeHtml(dayNameValue)}<span class="date-label">${escapeHtml(formatDate(day.dateKey))}</span></span><span class="counts"><span class="count">✅ Принято: ${s.accepted}</span><span class="count">↘ Отклонено: ${s.rejected}</span><span class="count"><span class="dot red"></span>Ошибки: ${s.errors}</span><span class="count"><span class="dot blue"></span>Уведомления: ${s.notices}</span></span><span class="chev">⌄</span></summary><div class="day-body"><div class="hour-list">${hourRows}</div></div></details>`;
+        return `<details class="day"><summary class="day-summary"><span class="day-name">${escapeHtml(dayName(day.dateKey))}<span class="date-label">${escapeHtml(formatDate(day.dateKey))}</span></span><span class="counts"><span class="count">✅ Принято: ${s.accepted}</span><span class="count">↘ Отклонено: ${s.rejected}</span><span class="count"><span class="dot red"></span>Ошибки: ${s.errors}</span><span class="count"><span class="dot blue"></span>Уведомления: ${s.notices}</span></span><span class="chev">⌄</span></summary><div class="day-body"><div class="hour-list">${hourRows}</div></div></details>`;
     }).join('');
 
     const bestDayText = bestDay && bestDay.summary.accepted > 0 ? `${dayName(bestDay.dateKey)}, ${formatDate(bestDay.dateKey)} · ${bestDay.summary.accepted} принятых` : 'Пока недостаточно данных';
     const bestHourText = bestHour && bestHour.accepted > 0 ? `${String(bestHour.hour).padStart(2, '0')}:00–${String((bestHour.hour + 1) % 24).padStart(2, '0')}:00 · ${bestHour.accepted} принятых` : 'Пока недостаточно данных';
-    const maxErrorCount = Math.max(1, ...Array.from(errorCounts.values()));
     const codesTable = errorCounts.size
         ? `<table class="code-table"><thead><tr><th>Код</th><th>Классификация</th><th>Количество</th></tr></thead><tbody>${Array.from(errorCounts.entries()).sort((a, b) => b[1] - a[1]).map(([code, count]) => `<tr><td><code>${escapeHtml(code)}</code></td><td>${escapeHtml(getErrorLabel(code))}</td><td><span style="color:var(--red)">${count}</span></td></tr>`).join('')}</tbody></table>`
         : '<div class="empty">За выбранный период ошибок не зарегистрировано.</div>';
+
+    const detailLimitNotice = allDetailCount > MAX_WEEKLY_REPORT_DETAIL_EVENTS
+        ? `<div class="notice">Чтобы отчёт не перегружал бота и браузер, показаны последние ${MAX_WEEKLY_REPORT_DETAIL_EVENTS} из ${allDetailCount} записей ошибок и уведомлений. Статистика, графики и счётчики учитывают все события за период.</div>`
+        : '';
 
     const body = `${statsCards}
       <section class="panel"><div class="section-head"><div><h2>Активность по дням</h2><p>Сравнение числа подходящих, отклонённых объявлений и инцидентов</p></div><span class="pill">7 дней</span></div>${dailyChart}<div class="legend"><span><span class="dot green"></span>Принято AI</span><span><span class="dot gray"></span>Отклонено AI</span><span><span class="dot red"></span>Ошибки</span><span><span class="dot blue"></span>Уведомления</span></div></section>
       <section class="panel"><div class="section-head"><div><h2>Когда результат лучше</h2><p>Ориентир по числу объявлений, которые AI оставил</p></div></div><div class="best-grid"><div class="best"><div class="label">Самый результативный день</div><strong>${escapeHtml(bestDayText)}</strong></div><div class="best"><div class="label">Самый результативный час</div><strong>${escapeHtml(bestHourText)}</strong></div></div></section>
       <section class="panel"><div class="section-head"><div><h2>Ошибки по категориям</h2><p>Одинаковые технические причины сгруппированы по коду</p></div><span class="pill">${total.errors} всего</span></div>${codesTable}</section>
-      <section class="panel"><div class="section-head"><div><h2>Подробная хронология</h2><p>Откройте день, затем час. Красная точка — ошибка, синяя — информационное событие.</p></div><span class="pill">Пн — Вс</span></div><div class="day-list">${dayDetails}</div><div class="notice">✅ — объявление принято AI; ↘ — отклонено. Уведомления о переключении модели и успешном обходе ошибки не отправляются в чат, а отображаются здесь в хронологическом порядке.</div></section>`;
+      <section class="panel"><div class="section-head"><div><h2>Подробная хронология</h2><p>Откройте день, затем час. Красная точка — ошибка, синяя — информационное событие.</p></div><span class="pill">Пн — Вс</span></div><div class="day-list">${dayDetails}</div>${detailLimitNotice}<div class="notice">✅ — объявление принято AI; ↘ — отклонено. Уведомления о переключении модели и успешном обходе ошибки отображаются здесь в хронологическом порядке.</div></section>`;
 
     return {
         html: htmlDocument('Отчёт о работе AI за последнюю неделю', `${formatDate(dateKeys[0])} — ${formatDate(dateKeys[dateKeys.length - 1])} · ${total.total} обработанных объявлений`, body),
@@ -682,37 +913,276 @@ function dayName(dateKey) {
     return name.charAt(0).toLocaleUpperCase('ru-RU') + name.slice(1);
 }
 
-function createWeeklyReportLink(chatId) {
+
+async function readWeeklyReportEventsFromJournal(chatId) {
+    const filePath = path.join(reportDirectory, `${safeFilePart(chatId)}.jsonl`);
+    if (!fs.existsSync(filePath)) return [];
+    const cutoff = Date.now() - REPORT_SNAPSHOT_WINDOW_MS;
+    const { events: recentEvents } = await readRecentJournalRecordsAsync(filePath, chatId, cutoff, Date.now());
+    return recentEvents.map(saved => {
+        const expired = saved.type === 'error' && isErrorReportExpired(saved);
+        const metadata = saved.metadata && saved.metadata.compactBatch ? {
+            compactBatch: true,
+            batchSize: Number(saved.metadata.batchSize) || 1,
+            errorCodeCounts: saved.metadata.errorCodeCounts || {}
+        } : saved.metadata && saved.metadata.batchMember ? { batchMember: true }
+            : saved.metadata && saved.metadata.batchError ? { batchError: true, batchSize: Number(saved.metadata.batchSize) || 1 }
+                : null;
+        const ad = saved.ad || null;
+        return {
+            id: saved.id,
+            publicId: saved.publicId,
+            chatId: String(saved.chatId || chatId),
+            timestamp: saved.timestamp,
+            type: saved.type,
+            code: saved.code || 'AI_UNKNOWN',
+            title: expired ? '' : toText(saved.title || '', 300),
+            message: expired ? '' : toText(saved.message || '', MAX_WEEKLY_EVENT_MESSAGE),
+            model: expired ? '' : toText(saved.model || '', 120),
+            reportExpired: Boolean(expired || saved.reportExpired),
+            ad: !expired && ad ? {
+                title: toText(ad.title || '', 300),
+                description: '',
+                link: toText(ad.link || '', 1000),
+                category: toText(ad.category || '', 150),
+                region: toText(ad.region || '', 100),
+                city: toText(ad.city || '', 100),
+                priceByn: Number.isFinite(Number(ad.priceByn)) ? Number(ad.priceByn) : null,
+                reason: toText(ad.reason || '', 500)
+            } : null,
+            metadata
+        };
+    });
+}
+
+function recoverPendingJournal(filePath) {
+    const pendingPath = `${filePath}.pending`;
+    if (!fs.existsSync(pendingPath)) return;
+    try {
+        const pending = fs.readFileSync(pendingPath);
+        if (pending.length) fs.appendFileSync(filePath, pending);
+        fs.unlinkSync(pendingPath);
+    } catch (error) {
+        console.error('Не удалось восстановить очередь журнала AI:', error.message);
+    }
+}
+
+function scheduleJournalCompaction(chatId, force = false) {
+    if (!configured) return;
+    const key = String(chatId);
+    if (journalCompactionsInProgress.has(key) || journalCompactionQueue.includes(key)) return;
+    const lastCompaction = lastJournalCompactionByChat.get(key) || 0;
+    if (!force && Date.now() - lastCompaction < 6 * 60 * 60 * 1000) return;
+    journalCompactionsInProgress.add(key);
+    journalCompactionQueue.push(key);
+    pumpJournalCompactionQueue();
+}
+
+function pumpJournalCompactionQueue() {
+    if (activeJournalCompactionWorker || !journalCompactionQueue.length) return;
+    const chatId = journalCompactionQueue.shift();
+    activeJournalCompactionWorker = true;
+    let worker;
+    let result = null;
+    let workerError = null;
+    const logPath = path.join(reportDirectory, `${safeFilePart(chatId)}.jsonl`);
+    const pendingPath = `${logPath}.pending`;
+
+    const finish = () => {
+        try {
+            if (!workerError && result && result.ok && result.tempPath && fs.existsSync(result.tempPath)) {
+                fs.renameSync(result.tempPath, logPath);
+                if (fs.existsSync(pendingPath)) {
+                    const pending = fs.readFileSync(pendingPath);
+                    if (pending.length) fs.appendFileSync(logPath, pending);
+                    fs.unlinkSync(pendingPath);
+                }
+                lastJournalCompactionByChat.set(chatId, Date.now());
+            } else {
+                if (result && result.tempPath && fs.existsSync(result.tempPath)) fs.unlinkSync(result.tempPath);
+                if (fs.existsSync(pendingPath)) {
+                    const pending = fs.readFileSync(pendingPath);
+                    if (pending.length) fs.appendFileSync(logPath, pending);
+                    fs.unlinkSync(pendingPath);
+                }
+            }
+        } catch (error) {
+            console.error('Не удалось завершить компактацию журнала AI:', error.message);
+        } finally {
+            journalCompactionsInProgress.delete(chatId);
+            activeJournalCompactionWorker = false;
+            pumpJournalCompactionQueue();
+        }
+    };
+
+    try {
+        worker = new Worker(__filename, {
+            workerData: {
+                task: 'compact-journal',
+                chatId,
+                reportDirectory,
+                retentionMs: MEMORY_EVENT_RETENTION_MS,
+                errorReportTtlMs: ERROR_REPORT_TTL_MS
+            }
+        });
+        worker.once('message', message => { result = message; });
+        worker.once('error', error => { workerError = error; });
+        worker.once('exit', code => {
+            if (!workerError && code !== 0) workerError = new Error(`Компактация журнала завершилась с кодом ${code}`);
+            finish();
+        });
+    } catch (error) {
+        workerError = error;
+        finish();
+    }
+}
+
+function pumpWeeklyReportWorkers() {
+    while (activeWeeklyReportWorkers < MAX_WEEKLY_REPORT_WORKERS && weeklyReportWorkerQueue.length) {
+        const job = weeklyReportWorkerQueue.shift();
+        activeWeeklyReportWorkers++;
+        let settled = false;
+        let worker;
+
+        const finish = (error, report) => {
+            if (settled) return;
+            settled = true;
+            activeWeeklyReportWorkers--;
+            if (error) job.reject(error);
+            else job.resolve(report);
+            pumpWeeklyReportWorkers();
+        };
+
+        try {
+            worker = new Worker(__filename, {
+                workerData: {
+                    task: 'weekly-report',
+                    chatId: job.chatId,
+                    reportDirectory,
+                    timezone: reportTimezone
+                }
+            });
+            let workerResult = null;
+            let workerError = null;
+            worker.once('message', result => { workerResult = result; });
+            worker.once('error', error => { workerError = error; });
+            worker.once('exit', code => {
+                if (workerError) {
+                    finish(workerError);
+                } else if (code !== 0) {
+                    finish(new Error(`Поток формирования отчёта завершился с кодом ${code}`));
+                } else if (!workerResult || !workerResult.ok) {
+                    finish(new Error(workerResult && workerResult.error || 'Поток не вернул готовый отчёт'));
+                } else {
+                    finish(null, workerResult.report);
+                }
+            });
+        } catch (error) {
+            finish(error);
+        }
+    }
+}
+
+function renderWeeklyReportInWorker(chatId) {
+    return new Promise((resolve, reject) => {
+        if (activeWeeklyReportWorkers >= MAX_WEEKLY_REPORT_WORKERS && weeklyReportWorkerQueue.length >= MAX_PENDING_WEEKLY_REPORT_JOBS) {
+            reject(new Error('Слишком много запросов на отчёт одновременно. Повторите попытку через минуту.'));
+            return;
+        }
+        weeklyReportWorkerQueue.push({ chatId: String(chatId), resolve, reject });
+        pumpWeeklyReportWorkers();
+    });
+}
+
+function removeWeeklyReportEntry(entry) {
+    if (!entry) return;
+    weeklyReportTokens.delete(entry.token);
+    if (weeklyReportsByChatId.get(String(entry.chatId)) === entry) {
+        weeklyReportsByChatId.delete(String(entry.chatId));
+    }
+}
+
+function evictOldWeeklyReports() {
+    const now = Date.now();
+    for (const entry of [...weeklyReportsByChatId.values()]) {
+        if (entry.expiresAt <= now) removeWeeklyReportEntry(entry);
+    }
+    while (weeklyReportsByChatId.size > MAX_WEEKLY_REPORT_CACHE_SIZE) {
+        let oldest = null;
+        for (const entry of weeklyReportsByChatId.values()) {
+            if (!oldest || entry.lastUsedAt < oldest.lastUsedAt) oldest = entry;
+        }
+        removeWeeklyReportEntry(oldest);
+    }
+}
+
+async function createWeeklyReportLink(chatId) {
     ensureInitialized();
     if (!publicBaseUrl) {
         throw new Error('Не задан AI_REPORT_BASE_URL: для HTML-отчёта в браузере нужен публичный HTTPS-адрес.');
     }
 
     const normalizedChatId = String(chatId);
-    const report = buildWeeklyReport(normalizedChatId);
     const now = Date.now();
-
-    for (const [token, entry] of weeklyReportTokens.entries()) {
-        if (!entry || entry.expiresAt <= now) weeklyReportTokens.delete(token);
+    const cached = weeklyReportsByChatId.get(normalizedChatId);
+    if (cached && cached.expiresAt > now && now - cached.generatedAt < WEEKLY_REPORT_REBUILD_INTERVAL_MS) {
+        cached.lastUsedAt = now;
+        return {
+            summary: cached.summary,
+            filename: cached.filename,
+            url: `${publicBaseUrl}/ai-report-weekly/${cached.token}`,
+            expiresAt: new Date(cached.expiresAt).toISOString()
+        };
     }
 
-    const token = crypto.randomBytes(20).toString('hex');
-    weeklyReportTokens.set(token, {
-        chatId: normalizedChatId,
-        expiresAt: now + WEEKLY_REPORT_TOKEN_TTL_MS
-    });
+    if (weeklyReportJobs.has(normalizedChatId)) return weeklyReportJobs.get(normalizedChatId);
 
-    while (weeklyReportTokens.size > 5000) {
-        const oldestToken = weeklyReportTokens.keys().next().value;
-        weeklyReportTokens.delete(oldestToken);
+    const job = (async () => {
+        // Отчёт читается из журнала и полностью строится в worker thread.
+        // Большие массивы событий и HTML не копируются через основной event loop.
+        const report = await renderWeeklyReportInWorker(normalizedChatId);
+        const completedAt = Date.now();
+        let entry = weeklyReportsByChatId.get(normalizedChatId);
+
+        if (!entry || entry.expiresAt <= completedAt) {
+            if (entry) removeWeeklyReportEntry(entry);
+            const token = crypto.randomBytes(20).toString('hex');
+            entry = {
+                chatId: normalizedChatId,
+                token,
+                expiresAt: completedAt + WEEKLY_REPORT_TOKEN_TTL_MS,
+                generatedAt: completedAt,
+                lastUsedAt: completedAt,
+                html: report.html,
+                summary: report.summary,
+                filename: report.filename
+            };
+            weeklyReportsByChatId.set(normalizedChatId, entry);
+            weeklyReportTokens.set(token, entry);
+        } else {
+            // Обновляем тот же отчёт и ссылку, не создавая новые копии для пользователя.
+            entry.generatedAt = completedAt;
+            entry.lastUsedAt = completedAt;
+            entry.html = report.html;
+            entry.summary = report.summary;
+            entry.filename = report.filename;
+        }
+
+        evictOldWeeklyReports();
+        return {
+            summary: entry.summary,
+            filename: entry.filename,
+            url: `${publicBaseUrl}/ai-report-weekly/${entry.token}`,
+            expiresAt: new Date(entry.expiresAt).toISOString()
+        };
+    })();
+
+    weeklyReportJobs.set(normalizedChatId, job);
+    try {
+        return await job;
+    } finally {
+        if (weeklyReportJobs.get(normalizedChatId) === job) weeklyReportJobs.delete(normalizedChatId);
     }
-
-    return {
-        summary: report.summary,
-        filename: report.filename,
-        url: `${publicBaseUrl}/ai-report-weekly/${token}`,
-        expiresAt: new Date(now + WEEKLY_REPORT_TOKEN_TTL_MS).toISOString()
-    };
 }
 
 function createWeeklyReportFile(chatId) {
@@ -769,12 +1239,13 @@ function handleHttpRequest(req, res) {
         const token = weeklyMatch[1];
         const entry = weeklyReportTokens.get(token);
         if (!entry || entry.expiresAt <= Date.now()) {
-            weeklyReportTokens.delete(token);
+            if (entry) removeWeeklyReportEntry(entry);
             res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
             res.end(htmlDocument('Ссылка устарела', 'Ссылка на недельный отчёт больше не действует. Запросите новый отчёт в меню /ai.', '<section class="panel"><p>Откройте меню /ai и нажмите «Отчёт о работе AI за последнюю неделю», чтобы создать новую ссылку.</p></section>'));
             return true;
         }
-        html = buildWeeklyReport(entry.chatId).html;
+        entry.lastUsedAt = Date.now();
+        html = entry.html;
     } else {
         const event = getEvent(match[1]);
         if (!event) {
@@ -813,3 +1284,47 @@ module.exports = {
     handleHttpRequest,
     recordBatchError
 };
+
+
+if (!isMainThread && workerData && (workerData.task === 'weekly-report' || workerData.task === 'compact-journal')) {
+    (async () => {
+        try {
+            reportDirectory = workerData.reportDirectory;
+            const chatId = String(workerData.chatId);
+            const filePath = path.join(reportDirectory, `${safeFilePart(chatId)}.jsonl`);
+
+            if (workerData.task === 'compact-journal') {
+                if (!fs.existsSync(filePath)) {
+                    parentPort.postMessage({ ok: true, tempPath: null });
+                    return;
+                }
+                const cutoff = Date.now() - Number(workerData.retentionMs || MEMORY_EVENT_RETENTION_MS);
+                const now = Date.now();
+                const { events } = await readRecentJournalRecordsAsync(filePath, chatId, cutoff, now);
+                for (const event of events) {
+                    if (event.type === 'error' && now - Date.parse(event.timestamp) >= Number(workerData.errorReportTtlMs || ERROR_REPORT_TTL_MS)) {
+                        redactExpiredErrorReport(event);
+                    }
+                }
+                const tempPath = `${filePath}.compact-${process.pid}-${crypto.randomBytes(5).toString('hex')}`;
+                const contents = events.length ? `${events.map(event => JSON.stringify(event)).join('\n')}\n` : '';
+                await fs.promises.writeFile(tempPath, contents, 'utf8');
+                parentPort.postMessage({ ok: true, tempPath });
+                return;
+            }
+
+            reportTimezone = workerData.timezone || 'Europe/Minsk';
+            cachedDatePartsFormatter = null;
+            cachedDateTimeFormatter = null;
+            cachedReportTimezone = reportTimezone;
+            configured = true;
+            const events = await readWeeklyReportEventsFromJournal(chatId);
+            const report = buildWeeklyReport(chatId, events);
+            parentPort.postMessage({ ok: true, report });
+        } catch (error) {
+            parentPort.postMessage({ ok: false, error: error && error.message ? error.message : String(error) });
+        } finally {
+            parentPort.close();
+        }
+    })();
+}
