@@ -207,8 +207,9 @@ const formatAdMessage = (ad, chatId) => {
             ? `⚠️ Ошибка AI. <a href="${escapeHtml(reportUrl)}">Отчёт об ошибке</a>\n\n`
             : '⚠️ Ошибка AI. Отчёт временно недоступен.\n\n';
     } else if (ad.aiMark) {
+        const decisionTitle = ad.aiPhotoAnalyzed ? 'Решение AI (фото)' : 'Решение AI';
         aiInfo =
-            `Решение AI: ${escapeHtml(ad.aiMark)}\n` +
+            `${decisionTitle}: ${escapeHtml(ad.aiMark)}\n` +
             `Почему: ${escapeHtml(
                 String(ad.aiReason || 'Причина не указана').slice(0, 300)
             )}\n\n`;

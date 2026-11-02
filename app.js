@@ -916,8 +916,15 @@ const sendAiWeeklyReport = async chatId => {
     }
 };
 
+const MAX_AI_REASON_WORDS = 15;
+
+const limitAiReasonWords = value => {
+    const words = String(value || '').trim().replace(/\s+/g, ' ').split(' ').filter(Boolean);
+    return words.slice(0, MAX_AI_REASON_WORDS).join(' ');
+};
+
 const buildGeminiSystemPrompt = (prompt, mode = 'standard') => {
-    const standardSystemPrompt = `${prompt}\n\nОБЯЗАТЕЛЬНЫЕ ТЕХНИЧЕСКИЕ ПРАВИЛА ОТВЕТА:\n1. Оцени каждое объявление отдельно и реши, соответствует ли оно интересам пользователя и заданному промпту.\n2. Используй только ID из входного списка. Не придумывай, не изменяй и не переставляй ID между объявлениями.\n3. Верни строго валидный JSON без Markdown, пояснений и текста вокруг. Формат: {"decisions":[{"id":"ID_1","keep":true,"reason":"Краткая причина решения"}]}.\n4. Верни ровно одно решение для каждого входного объявления. Не пропускай объявления.\n5. Поле keep должно быть true, если объявление подходит и его следует оставить, или false, если оно не подходит.\n6. В поле reason напиши короткое объяснение решения на русском языке, желательно одним предложением и не длиннее 160 символов.\n7. Если keep=true, объясни, какие признаки объявления соответствуют запросу пользователя. Если keep=false, объясни конкретную причину несоответствия.\n8. Используй двухэтапный анализ информации об объявлении. СНАЧАЛА анализируй основную информацию: название (title), описание (description), цену, категорию и локацию. Если этих данных достаточно, чтобы уверенно оценить соответствие объявления запросу пользователя, принимай решение на их основании. Не используй дополнительные характеристики attributes без необходимости и не ищи в них дополнительные причины для отклонения подходящего объявления. ТОЛЬКО ЕСЛИ основной информации недостаточно, она неоднозначна или не позволяет уверенно определить важные характеристики товара, обратись к полю attributes. Используй его исключительно для уточнения конкретных недостающих сведений: типа товара, объёма памяти, форм-фактора, состояния и других характеристик. Дополнительные атрибуты являются вспомогательным источником, а не заменой основной информации. Не позволяй им без необходимости менять решение, уже обоснованное достаточными основными данными. Если основная информация прямо противоречит атрибутам, не игнорируй это противоречие и не делай необоснованных выводов. Если и после проверки атрибутов данных недостаточно, прямо укажи это в причине решения. Не выдумывай отсутствующие факты.9. Не добавляй длинные рассуждения. Нужна только краткая причина, понятная пользователю и полезная для корректировки промпта.\n10. Если данных недостаточно, прямо укажи это в причине вместо догадок.\n11. Если входной список пуст, верни {"decisions":[]}.\n12. ID всегда должны быть строками, поле keep — логическим значением, поле reason — строкой.`;
+    const standardSystemPrompt = `${prompt}\n\nОБЯЗАТЕЛЬНЫЕ ТЕХНИЧЕСКИЕ ПРАВИЛА ОТВЕТА:\n1. Оцени каждое объявление отдельно и реши, соответствует ли оно интересам пользователя и заданному промпту.\n2. Используй только ID из входного списка. Не придумывай, не изменяй и не переставляй ID между объявлениями.\n3. Верни строго валидный JSON без Markdown, пояснений и текста вокруг. Формат: {"decisions":[{"id":"ID_1","keep":true,"reason":"Краткая причина решения"}]}.\n4. Верни ровно одно решение для каждого входного объявления. Не пропускай объявления.\n5. Поле keep должно быть true, если объявление подходит и его следует оставить, или false, если оно не подходит.\n6. В поле reason напиши короткое объяснение решения на русском языке, желательно одним предложением и не более ${MAX_AI_REASON_WORDS} слов.\n7. Если keep=true, объясни, какие признаки объявления соответствуют запросу пользователя. Если keep=false, объясни конкретную причину несоответствия.\n8. Используй двухэтапный анализ информации об объявлении. СНАЧАЛА анализируй основную информацию: название (title), описание (description), цену, категорию и локацию. Если этих данных достаточно, чтобы уверенно оценить соответствие объявления запросу пользователя, принимай решение на их основании. Не используй дополнительные характеристики attributes без необходимости и не ищи в них дополнительные причины для отклонения подходящего объявления. ТОЛЬКО ЕСЛИ основной информации недостаточно, она неоднозначна или не позволяет уверенно определить важные характеристики товара, обратись к полю attributes. Используй его исключительно для уточнения конкретных недостающих сведений: типа товара, объёма памяти, форм-фактора, состояния и других характеристик. Дополнительные атрибуты являются вспомогательным источником, а не заменой основной информации. Не позволяй им без необходимости менять решение, уже обоснованное достаточными основными данными. Если основная информация прямо противоречит атрибутам, не игнорируй это противоречие и не делай необоснованных выводов. Если и после проверки атрибутов данных недостаточно, прямо укажи это в причине решения. Не выдумывай отсутствующие факты.9. Не добавляй длинные рассуждения. Нужна только краткая причина, понятная пользователю и полезная для корректировки промпта.\n10. Если данных недостаточно, прямо укажи это в причине вместо догадок.\n11. Если входной список пуст, верни {"decisions":[]}.\n12. ID всегда должны быть строками, поле keep — логическим значением, поле reason — строкой.`;
 
     if (mode === 'triage') {
         return `${prompt}\n\nРЕЖИМ ПЕРВОГО ЭТАПА — ОПРЕДЕЛЕНИЕ НЕОПРЕДЕЛЁННЫХ ОБЪЯВЛЕНИЙ:\n` +
@@ -927,7 +934,7 @@ const buildGeminiSystemPrompt = (prompt, mode = 'standard') => {
             `Если по имеющимся фактам нельзя с достаточной уверенностью принять решение — например, не хватает существенной информации о самом товаре, его модели, состоянии, комплектности или важной характеристике — добавь ID в массив additionalResearch и НЕ добавляй это объявление в decisions. Недостаток данных или неоднозначность сами по себе не означают, что объявление плохое. Не выдумывай факты.\n` +
             `Если объявление явно не подходит по запросу или есть конкретный факт несоответствия, отклони его обычным решением keep=false; не отправляй такие объявления на дополнительное исследование без причины.\n` +
             `Каждый входной ID должен находиться ровно в одном месте: либо в decisions, либо в additionalResearch. Не дублируй ID. additionalResearch — массив строковых ID из входного списка, не объекты и не описания. Не выдумывай дополнительные ID.\n` +
-            `reason — короткое объяснение на русском, не длиннее 160 символов. Ответ только валидный JSON, без Markdown и любого текста вне JSON. Если вход пуст, верни {\"decisions\":[],\"additionalResearch\":[]}.`;
+            `reason — короткое объяснение на русском, не более ${MAX_AI_REASON_WORDS} слов. Ответ только валидный JSON, без Markdown и любого текста вне JSON. Если вход пуст, верни {\"decisions\":[],\"additionalResearch\":[]}.`;
     }
 
     if (mode === 'finalResearch') {
@@ -941,6 +948,9 @@ const buildGeminiSystemPrompt = (prompt, mode = 'standard') => {
 
     return standardSystemPrompt;
 };
+
+const GEMINI_REQUEST_TIMEOUT_MS = 30000;
+const GEMINI_PHOTO_REQUEST_TIMEOUT_MS = 60000;
 
 const MAX_AI_RESEARCH_ADS_PER_REQUEST = 1;
 const MAX_AI_PHOTOS_PER_AD = 8;
@@ -1258,10 +1268,119 @@ const buildGeminiUserParts = (ads, options = {}) => {
     return parts;
 };
 
+const createGeminiInvalidResponseError = ({
+    message,
+    answer = '',
+    model,
+    finishReason,
+    blockReason
+}) => {
+    const diagnostics = [
+        message,
+        `Модель: ${model || 'не указана'}`,
+        `finishReason: ${finishReason || 'не указан'}`
+    ];
+
+    if (blockReason) diagnostics.push(`promptFeedback.blockReason: ${blockReason}`);
+    if (answer) diagnostics.push(`Полный ответ Gemini:\n${answer}`);
+
+    const error = new Error(diagnostics.join('\n'));
+    error.isInvalidResponse = true;
+    error.finishReason = finishReason || null;
+    error.model = model || null;
+    error.responseText = answer || '';
+    error.promptBlockReason = blockReason || null;
+    return error;
+};
+
+const normalizeGeminiResponse = (parsed, ads, options, responseMeta) => {
+    const invalid = message => {
+        throw createGeminiInvalidResponseError({
+            message,
+            answer: responseMeta.answer,
+            model: responseMeta.model,
+            finishReason: responseMeta.finishReason,
+            blockReason: responseMeta.blockReason
+        });
+    };
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.decisions)) {
+        invalid('Gemini вернул некорректный JSON: отсутствует массив decisions.');
+    }
+
+    const inputIds = ads.map(ad => ad && ad.id).filter(id => typeof id === 'string');
+    const validInputIds = new Set(inputIds);
+    const decisionIds = new Set();
+    const normalizedDecisions = [];
+
+    for (const decision of parsed.decisions) {
+        if (!decision || typeof decision !== 'object' ||
+            typeof decision.id !== 'string' ||
+            typeof decision.keep !== 'boolean' ||
+            typeof decision.reason !== 'string') {
+            invalid('Gemini вернул решение с некорректными или отсутствующими полями id, keep или reason.');
+        }
+
+        if (!validInputIds.has(decision.id)) {
+            invalid(`Gemini вернул неизвестный ID: ${decision.id}.`);
+        }
+
+        if (decisionIds.has(decision.id)) {
+            invalid(`Gemini вернул повторное решение для ID ${decision.id}.`);
+        }
+
+        decisionIds.add(decision.id);
+        normalizedDecisions.push({
+            id: decision.id,
+            keep: decision.keep,
+            reason: limitAiReasonWords(decision.reason) || 'Gemini не указал причину решения'
+        });
+    }
+
+    if (options.mode === 'triage') {
+        if (!Array.isArray(parsed.additionalResearch)) {
+            invalid('В JSON первого этапа отсутствует массив additionalResearch.');
+        }
+
+        const researchIds = new Set();
+        for (const id of parsed.additionalResearch) {
+            if (typeof id !== 'string' || !validInputIds.has(id)) {
+                invalid(`Gemini вернул некорректный или неизвестный ID в additionalResearch: ${String(id)}.`);
+            }
+            if (researchIds.has(id)) {
+                invalid(`Gemini повторно указал ID ${id} в additionalResearch.`);
+            }
+            if (decisionIds.has(id)) {
+                invalid(`Gemini одновременно поместил ID ${id} в decisions и additionalResearch.`);
+            }
+            researchIds.add(id);
+        }
+
+        const missingIds = inputIds.filter(id => !decisionIds.has(id) && !researchIds.has(id));
+        if (missingIds.length) {
+            invalid(`Gemini не распределил все входные объявления. Отсутствуют ID: ${missingIds.join(', ')}.`);
+        }
+
+        return {
+            decisions: normalizedDecisions,
+            additionalResearch: [...researchIds]
+        };
+    }
+
+    const missingIds = inputIds.filter(id => !decisionIds.has(id));
+    if (missingIds.length) {
+        invalid(`Gemini вернул не все решения. Отсутствуют ID: ${missingIds.join(', ')}.`);
+    }
+
+    return normalizedDecisions;
+};
+
 const callGemini = async (apiKey, prompt, ads, model = GEMINI_MODELS[0], options = {}) => {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
     const controller = new AbortController();
-    const timeoutMs = options.hasInlineImages ? 60000 : 20000;
+    const timeoutMs = options.hasInlineImages
+        ? GEMINI_PHOTO_REQUEST_TIMEOUT_MS
+        : GEMINI_REQUEST_TIMEOUT_MS;
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
     const systemPrompt = buildGeminiSystemPrompt(prompt, options.mode);
@@ -1309,58 +1428,49 @@ const callGemini = async (apiKey, prompt, ads, model = GEMINI_MODELS[0], options
         }
 
         const candidate = data.candidates && data.candidates[0];
+        const finishReason = candidate && candidate.finishReason
+            ? candidate.finishReason
+            : 'не указан';
+        const blockReason = data.promptFeedback && data.promptFeedback.blockReason
+            ? data.promptFeedback.blockReason
+            : null;
 
         const answer = candidate && candidate.content && candidate.content.parts
             ? candidate.content.parts.map(part => part.text || '').join('').trim()
             : '';
 
         if (!answer) {
-            const reason = candidate && candidate.finishReason
-                ? candidate.finishReason
-                : data.promptFeedback && data.promptFeedback.blockReason
-                    ? data.promptFeedback.blockReason
-                    : 'причина не указана';
-
-            throw new Error(`Gemini вернул пустой ответ. Причина: ${reason}`);
+            const error = createGeminiInvalidResponseError({
+                message: 'Gemini вернул пустой ответ.',
+                model,
+                finishReason,
+                blockReason
+            });
+            // MAX_TOKENS может оставить ответ пустым или незавершённым — пробуем следующую модель.
+            if (finishReason === 'MAX_TOKENS') error.isInvalidResponse = true;
+            else error.isInvalidResponse = false;
+            throw error;
         }
 
         let parsed;
-
         try {
             parsed = JSON.parse(answer);
-        } catch (error) {
-            throw new Error(`Gemini вернул некорректный JSON: ${answer.slice(0, 200)}`);
+        } catch (parseError) {
+            throw createGeminiInvalidResponseError({
+                message: `Gemini вернул некорректный JSON (${parseError.message}).`,
+                answer,
+                model,
+                finishReason,
+                blockReason
+            });
         }
 
-        if (!parsed || !Array.isArray(parsed.decisions)) {
-            throw new Error('В JSON отсутствует массив decisions');
-        }
-
-        const validInputIds = new Set(ads.map(ad => ad && ad.id).filter(id => typeof id === 'string'));
-        const normalizedDecisions = parsed.decisions
-            .filter(decision => decision && typeof decision.id === 'string' && typeof decision.keep === 'boolean')
-            .filter(decision => validInputIds.has(decision.id))
-            .map(decision => ({
-                id: decision.id,
-                keep: decision.keep,
-                reason: typeof decision.reason === 'string' && decision.reason.trim()
-                    ? decision.reason.trim().replace(/\s+/g, ' ').slice(0, 300)
-                    : 'Gemini не указал причину решения'
-            }));
-
-        if (options.mode === 'triage') {
-            if (!Array.isArray(parsed.additionalResearch)) {
-                throw new Error('В JSON первого этапа отсутствует массив additionalResearch');
-            }
-
-            return {
-                decisions: normalizedDecisions,
-                additionalResearch: [...new Set(parsed.additionalResearch
-                    .filter(id => typeof id === 'string' && validInputIds.has(id)))]
-            };
-        }
-
-        return normalizedDecisions;
+        return normalizeGeminiResponse(parsed, ads, options, {
+            answer,
+            model,
+            finishReason,
+            blockReason
+        });
     } catch (error) {
         if (error.name === 'AbortError') {
             const timeoutError = new Error(`Тайм-аут Gemini: модель ${model} не ответила за ${Math.round(timeoutMs / 1000)} секунд`);
@@ -1385,9 +1495,10 @@ const isGeminiQuotaError = error => {
 };
 
 // Ошибки квоты обрабатываются отдельно (сменой токена). Временная недоступность,
-// перегрузка, внутренние ошибки сервера и тайм-ауты требуют смены модели.
+// перегрузка, внутренние ошибки сервера, тайм-ауты и некорректные ответы требуют смены модели.
 const isGeminiModelRetryError = error => {
-    if (Boolean(error && error.isTimeout)) return true;
+    if (Boolean(error && (error.isTimeout || error.isInvalidResponse))) return true;
+    if (error && error.finishReason === 'MAX_TOKENS') return true;
     if (isGeminiQuotaError(error)) return false;
 
     const status = Number(error && error.status);
@@ -1400,11 +1511,11 @@ const isGeminiModelRetryError = error => {
 };
 
 const getGeminiModelErrorText = error => {
-    if (error && error.isTimeout) return `тайм-аут ${Math.round((error.timeoutMs || 20000) / 1000)} секунд`;
+    if (error && error.isTimeout) return `тайм-аут ${Math.round((error.timeoutMs || GEMINI_REQUEST_TIMEOUT_MS) / 1000)} секунд`;
     if ([500, 502, 503, 504].includes(Number(error && error.status))) {
         return `HTTP ${Number(error.status)} — внутренняя ошибка или временная перегрузка Gemini`;
     }
-    return String(error && (error.message || error) || error).replace(/\s+/g, ' ').slice(0, 180);
+    return String(error && (error.message || error) || error).replace(/\s+/g, ' ');
 };
 
 // Повторная попытка для второго этапа использует ту же стратегию, что и первый:
@@ -1506,6 +1617,9 @@ const callGeminiWithFallback = async ({
         failure.isTimeout = lastError.isTimeout;
         failure.timeoutMs = lastError.timeoutMs;
         failure.model = lastError.model;
+        failure.finishReason = lastError.finishReason;
+        failure.responseText = lastError.responseText;
+        failure.promptBlockReason = lastError.promptBlockReason;
     }
     failure.fallbackExhausted = true;
     failure.modelErrors = modelErrors.length;
@@ -1607,6 +1721,7 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
                 );
                 const researchErrorsById = new Map();
                 const researchModelById = new Map();
+                const researchPhotoAnalyzedById = new Set();
 
                 objectLink.aiCurrentKeyIndex = keyIndex;
                 objectLink.aiCurrentModelIndex = modelIndex;
@@ -1678,6 +1793,9 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
                             if (allowedResearchIds.has(decision.id)) {
                                 finalDecisionsById.set(decision.id, decision);
                                 researchModelById.set(decision.id, researchModel);
+                                if (Array.isArray(photosByAd[decision.id]) && photosByAd[decision.id].length > 0) {
+                                    researchPhotoAnalyzedById.add(decision.id);
+                                }
                             }
                         }
 
@@ -1691,7 +1809,7 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
                             }
                         }
                     } catch (researchError) {
-                        const message = `Ошибка дополнительного исследования: ${String(researchError.message || researchError).replace(/\s+/g, ' ').slice(0, 180)}`;
+                        const message = `Ошибка дополнительного исследования: ${String(researchError.message || researchError).replace(/\s+/g, ' ')}`;
                         console.error(`Ошибка дополнительного исследования Gemini (${researchModel}, токен ${keyIndex + 1}):`, researchError.message);
                         for (const item of researchChunk) {
                             researchErrorsById.set(item.id, {
@@ -1717,6 +1835,7 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
                             aiError: true,
                             aiErrorCode: researchError.code,
                             aiKeep: null,
+                            aiPhotoAnalyzed: false,
                             aiModel: researchError.model || model
                         };
                     }
@@ -1730,6 +1849,7 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
                         aiError: !decision,
                         aiErrorCode: decision ? '' : 'AI_MISSING_DECISION',
                         aiKeep: decision ? decision.keep : null,
+                        aiPhotoAnalyzed: researchPhotoAnalyzedById.has(id),
                         aiModel: researchModelById.get(id) || model
                     };
                 });
@@ -1754,7 +1874,7 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
 
                 return markAdsWithAiError(
                     ads,
-                    `Не удалось получить решение Gemini: ${String(error.message || error).replace(/\s+/g, ' ').slice(0, 180)}`,
+                    `Не удалось получить решение Gemini: ${String(error.message || error).replace(/\s+/g, ' ')}`,
                     { code: details.classifyError(error), error }
                 );
             }
@@ -2305,7 +2425,8 @@ async function sendNotification() {
                             ? `⚠️ Ошибка AI. <a href="${reportUrl}">Открыть отчёт</a>\n\n`
                             : '⚠️ Ошибка AI. Отчёт временно недоступен.\n\n';
                     } else if (getAiShowExplanations(objectLink) && ad.aiMark) {
-                        aiInfo = `Решение AI: ${ad.aiMark}\nПочему: ${ad.aiReason || 'Причина не указана'}\n\n`;
+                        const decisionTitle = ad.aiPhotoAnalyzed ? 'Решение AI (фото)' : 'Решение AI';
+                        aiInfo = `${decisionTitle}: ${ad.aiMark}\nПочему: ${ad.aiReason || 'Причина не указана'}\n\n`;
                     }
 
                     let messageString = `${aiInfo}${randomEmoji} ${ad.title || ''}\n\nОписание: ${String(ad.description || '').slice(0, 500)}\n\nОбласть: ${ad.stateTxt || '-'} / Город: ${ad.townTxt || '-'}\nЦена: ${price}\nКатегория: ${ad.categoryTxt || '-'}\nСсылка: ${ad.link || ''}`;
