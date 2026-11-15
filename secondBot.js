@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const TelegramBot = require('node-telegram-bot-api');
 const details = require('./details.js');
+const { getAdTelegramPhoto } = require('./adMedia.js');
 
 const {
     DIRECTORY_PATH,
@@ -199,117 +200,72 @@ const formatAdMessage = (ad, chatId) => {
     let aiInfo = '';
 
     if (ad.aiError || ad.aiMark === '⚠️') {
-        const reportUrl = ad.aiReportId
-            ? details.getReportUrl(chatId, ad.aiReportId)
-            : null;
-
+        const reportUrl = ad.aiReportId ? details.getReportUrl(chatId, ad.aiReportId) : null;
         aiInfo = reportUrl
-            ? `⚠️ Ошибка AI. <a href="${escapeHtml(reportUrl)}">Отчёт об ошибке</a>\n\n`
-            : '⚠️ Ошибка AI. Отчёт временно недоступен.\n\n';
+            ? `⚠️ Ошибка AI. <a href="${escapeHtml(reportUrl)}">Отчёт об ошибке</a>`
+            : '⚠️ Ошибка AI. Отчёт временно недоступен.';
     } else if (ad.aiMark) {
         const decisionTitle = ad.aiPhotoAnalyzed ? 'Решение AI (фото)' : 'Решение AI';
-        aiInfo =
-            `${decisionTitle}: ${escapeHtml(ad.aiMark)}\n` +
-            `Почему: ${escapeHtml(
-                String(ad.aiReason || 'Причина не указана').slice(0, 300)
-            )}\n\n`;
+        aiInfo = `${decisionTitle}: ${escapeHtml(ad.aiMark)}\nПочему: ${escapeHtml(ad.aiReason || 'Причина не указана')}`;
     } else {
-        aiInfo =
-            '⚪ AI не оценивал это объявление ' +
-            '(фильтр выключен или нет доступного токена).\n\n';
+        aiInfo = '⚪ AI не оценивал это объявление (фильтр выключен или нет доступного токена).';
     }
 
-    const price = Number(ad.priceByn) === 0
-        ? 'Договорная'
-        : `${escapeHtml(ad.priceByn)} BYN`;
-
-    const title = escapeHtml(ad.title || 'Без названия');
-    const description = escapeHtml(
-        String(ad.description || '').slice(0, 350)
-    );
-
-    const region = escapeHtml(ad.stateTxt || '-');
-    const city = escapeHtml(ad.townTxt || '-');
-    const category = escapeHtml(ad.categoryTxt || '-');
+    const hasContractPrice = Number(ad.priceByn) === 0;
+    const price = hasContractPrice ? 'Договорная' : `${escapeHtml(ad.priceByn)} BYN`;
     const link = String(ad.link || '');
+    const safeAdLink = /^https?:\/\//i.test(link) ? escapeHtml(link) : '';
+    const title = escapeHtml(ad.title || 'Без названия');
+    const linkedTitle = safeAdLink ? `<a href="${safeAdLink}">${title}</a>` : title;
+    const sellerId = String(ad.sellerId || '').trim();
+    const sellerUrl = sellerId ? `https://www.kufar.by/user/${encodeURIComponent(sellerId)}` : '';
+    const sellerLine = sellerUrl
+        ? `<a href="${sellerUrl}">Ссылка на продавца</a>`
+        : 'Ссылка на продавца недоступна';
+    const phoneStatus = ad.isPhone ? 'номер скрыт' : 'номер есть';
 
-    const safeAdLink = /^https?:\/\//i.test(link)
-        ? escapeHtml(link)
-        : '';
+    const messageParts = [
+        linkedTitle,
+        `Цена: ${price}`,
+        `Описание: ${escapeHtml(String(ad.description || '').slice(0, 500))}`,
+        `Область: ${escapeHtml(ad.stateTxt || '-')}${ad.townTxt ? ` / ${escapeHtml(ad.townTxt)}` : ''}`,
+        `Категория: ${escapeHtml(ad.categoryTxt || '-')}`,
+        `${sellerLine}, ${phoneStatus}`,
+        `[АУДИТ AI] ${aiInfo}`
+    ];
 
-    const message =
-        `[АУДИТ AI]\n` +
-        `${aiInfo}` +
-        `${title}\n\n` +
-        `Описание: ${description}\n\n` +
-        `Область: ${region} / Город: ${city}\n` +
-        `Цена: ${price}\n` +
-        `Категория: ${category}\n` +
-        `Ссылка: ${safeAdLink}`;
-
-    return message.slice(0, 1000);
+    return messageParts.join('\n\n').slice(0, 1000);
 };
 
 const sendAuditAd = async (chatId, ad) => {
     if (!bot) return;
 
     const message = formatAdMessage(ad, chatId);
-    const media = (Array.isArray(ad.img) ? ad.img : []).slice(0, 9);
-
+    const hasContractPrice = Number(ad.priceByn) === 0;
     const messageOptions = {
-        parse_mode: 'HTML'
+        parse_mode: 'HTML',
+        disable_notification: hasContractPrice && ad.contractPriceSoundEnabled === false,
+        disable_web_page_preview: true
     };
 
-    if (media.length === 0) {
+    const photo = ad.telegramPhotoPromise
+        ? await ad.telegramPhotoPromise
+        : await getAdTelegramPhoto(ad);
+    if (!photo) {
         await sendText(chatId, message, messageOptions);
         return;
     }
 
-    if (media.length === 1) {
-        try {
-            await sendGloballyLimited(() =>
-                bot.sendPhoto(
-                    chatId,
-                    media[0].media || EMPTY_IMAGE_URL,
-                    {
-                        caption: message,
-                        ...messageOptions
-                    }
-                )
-            );
-        } catch (error) {
-            console.error(
-                'Ошибка фото в аудит-боте, отправляю текст:',
-                error.message
-            );
-
-            await sendText(chatId, message, messageOptions);
-        }
-
-        return;
-    }
-
-    const mediaGroup = media.map((photo, index) => ({
-        type: 'photo',
-        media: photo.media || EMPTY_IMAGE_URL,
-        ...(index === 0
-            ? {
-                caption: message,
-                parse_mode: 'HTML'
-            }
-            : {})
-    }));
-
     try {
-        await sendGloballyLimited(() =>
-            bot.sendMediaGroup(chatId, mediaGroup)
-        );
+        await sendGloballyLimited(() => bot.sendPhoto(chatId, photo, {
+            caption: message,
+            ...messageOptions
+        }));
     } catch (error) {
         console.error(
-            'Ошибка альбома в аудит-боте, отправляю текст:',
+            'Ошибка фотографии в аудит-боте, отправляю текст:',
             error.message
         );
-
         await sendText(chatId, message, messageOptions);
     }
 };
@@ -400,12 +356,20 @@ const sendAuditBatch = (chatId, ads) => {
     }
 
     // Копируем пачку сразу: основной бот после вызова может очистить очередь.
-    const batch = ads.map(ad => ({
-        ...ad,
-        img: Array.isArray(ad.img)
-            ? ad.img.map(image => ({ ...image }))
-            : []
-    }));
+    const batch = ads.map(ad => {
+        const copy = {
+            ...ad,
+            img: Array.isArray(ad.img)
+                ? ad.img.map(image => ({ ...image }))
+                : []
+        };
+        // Передаём тот же promise от оригинального объявления: коллаж не создаётся повторно.
+        Object.defineProperty(copy, 'telegramPhotoPromise', {
+            value: getAdTelegramPhoto(ad),
+            enumerable: false
+        });
+        return copy;
+    });
 
     const key = String(chatId);
     const previous = chatQueues.get(key) || Promise.resolve();

@@ -138,6 +138,7 @@ const path = require('path');
 // Sharp загружается лениво: если зависимость не установлена, бот продолжит работу, а фото-проверка перейдёт на текстовый анализ.
 const TelegramBot = require('node-telegram-bot-api');
 const { addUncaughtExceptionCaptureCallback } = require('process');
+const { getAdTelegramPhoto, prepareAdTelegramPhotos } = require('./adMedia.js');
 
 details.initialize({
     directoryPath: DIRECTORY_PATH,
@@ -226,7 +227,9 @@ function parseArr(arr) {
             stateTxt: lodashFinder(short.ad_parameters, "Регион", "vl"),
             town: parseInt(lodashFinder(short.ad_parameters, "Город / Район", "v")),
             townTxt: lodashFinder(short.ad_parameters, "Город / Район", "vl"),
-            isPhone: short.phone_hidden,
+            isPhone: Boolean(short.phone_hidden),
+            sellerId: short.account_id || '',
+            remunerationType: short.remuneration_type,
             priceByn: parseInt(short.price_byn) / 100,
             title: short.subject,
             link: short.ad_link,
@@ -401,6 +404,17 @@ bot.on('callback_query', (callbackQuery) => {
     if (action.startsWith('ai_')) {
         bot.answerCallbackQuery(callbackQuery.id).catch(() => {});
 
+        const actionsRequiringKey = new Set([
+            'ai_weekly_report', 'ai_audit_help', 'ai_tokens', 'ai_prompt',
+            'ai_rejected_toggle', 'ai_explanations_toggle', 'ai_photo_check_toggle',
+            'ai_contract_sound_toggle', 'ai_toggle'
+        ]);
+        const isKeyManagementAction = /^ai_token_delete_\d+$/.test(action);
+        if ((actionsRequiringKey.has(action) || isKeyManagementAction) && getAiApiKeys(objectLink).length === 0) {
+            sendAiPanel(chatId, objectLink, msg.message_id);
+            return;
+        }
+
         if (action === 'ai_weekly_report') {
             sendAiWeeklyReport(chatId).catch(error => console.error('Ошибка отправки AI-отчёта:', error.message));
             return;
@@ -412,7 +426,8 @@ bot.on('callback_query', (callbackQuery) => {
             if (!reportEvent || String(reportEvent.chatId) !== String(chatId)) {
                 bot.sendMessage(chatId, 'Подробный отчёт не найден. Возможно, запись отсутствует в журнале.');
             } else {
-                bot.sendMessage(chatId, details.renderTelegramEventText(reportEvent));
+                sendLongTelegramText(chatId, details.renderTelegramEventText(reportEvent))
+                    .catch(error => console.error('Ошибка отправки подробного AI-отчёта:', error.message));
             }
             return;
         }
@@ -438,11 +453,6 @@ bot.on('callback_query', (callbackQuery) => {
 
         if (action === 'ai_help') {
             bot.sendMessage(chatId, '<b>Как получить Gemini API-ключ</b>\n\n1. Откройте <a href="https://aistudio.google.com/apikey">Google AI Studio — API keys</a>.\n2. Войдите в Google-аккаунт.\n3. Создайте API-ключ.\n4. Скопируйте его и отправьте боту через кнопку добавления токена.\n\nКлюч будет проверен тестовым запросом перед сохранением. Не отправляйте ключи посторонним.', { parse_mode: 'HTML', disable_web_page_preview: true });
-            return;
-        }
-
-        if (action === 'ai_locked') {
-            bot.sendMessage(chatId, 'Сначала добавьте действующий Gemini API-токен.');
             return;
         }
 
@@ -500,15 +510,12 @@ bot.on('callback_query', (callbackQuery) => {
             }
 
             writeUpdatesToFile(objectLink, chatId);
-            sendAiTokensPanel(chatId, objectLink, msg.message_id);
+            if (keys.length === 0) sendAiPanel(chatId, objectLink, msg.message_id);
+            else sendAiTokensPanel(chatId, objectLink, msg.message_id);
             return;
         }
 
         if (action === 'ai_prompt') {
-            if (!getAiApiKeys(objectLink).length) {
-                bot.sendMessage(chatId, 'Сначала добавьте API-токен.');
-                return;
-            }
 
             objectLink.aiInputMode = 'prompt';
             objectLink.aiPromptBuffer = '';
@@ -521,10 +528,6 @@ bot.on('callback_query', (callbackQuery) => {
         }
 
         if (action === 'ai_rejected_toggle') {
-            if (!getAiApiKeys(objectLink).length) {
-                bot.sendMessage(chatId, 'Сначала добавьте API-токен.');
-                return;
-            }
 
             objectLink.aiSendRejected = !getAiSendRejected(objectLink);
             writeUpdatesToFile(objectLink, chatId);
@@ -533,10 +536,6 @@ bot.on('callback_query', (callbackQuery) => {
         }
 
         if (action === 'ai_explanations_toggle') {
-            if (!getAiApiKeys(objectLink).length) {
-                bot.sendMessage(chatId, 'Сначала добавьте API-токен.');
-                return;
-            }
 
             objectLink.aiShowExplanations = !getAiShowExplanations(objectLink);
             writeUpdatesToFile(objectLink, chatId);
@@ -545,10 +544,6 @@ bot.on('callback_query', (callbackQuery) => {
         }
 
         if (action === 'ai_photo_check_toggle') {
-            if (!getAiApiKeys(objectLink).length) {
-                bot.sendMessage(chatId, 'Сначала добавьте API-токен.');
-                return;
-            }
 
             objectLink.aiPhotoCheckEnabled = !getAiPhotoCheckEnabled(objectLink);
             writeUpdatesToFile(objectLink, chatId);
@@ -556,11 +551,14 @@ bot.on('callback_query', (callbackQuery) => {
             return;
         }
 
+        if (action === 'ai_contract_sound_toggle') {
+            objectLink.aiContractPriceSoundEnabled = !getAiContractPriceSoundEnabled(objectLink);
+            writeUpdatesToFile(objectLink, chatId);
+            sendAiPanel(chatId, objectLink, msg.message_id);
+            return;
+        }
+
         if (action === 'ai_toggle') {
-            if (!getAiApiKeys(objectLink).length) {
-                bot.sendMessage(chatId, 'Сначала добавьте API-токен.');
-                return;
-            }
 
             objectLink.aiFilterEnabled = !objectLink.aiFilterEnabled;
 
@@ -696,6 +694,7 @@ const readDataFromFiles = () => {
                 exemplar.aiSendRejected = parsedJson.aiSendRejected === undefined ? true : Boolean(parsedJson.aiSendRejected);
                 exemplar.aiShowExplanations = parsedJson.aiShowExplanations === undefined ? true : Boolean(parsedJson.aiShowExplanations);
                 exemplar.aiPhotoCheckEnabled = Boolean(parsedJson.aiPhotoCheckEnabled);
+                exemplar.aiContractPriceSoundEnabled = parsedJson.aiContractPriceSoundEnabled !== false;
 
                 delete exemplar.aiApiKey;
 
@@ -765,6 +764,9 @@ const getAiShowExplanations = objectLink => objectLink.aiShowExplanations === un
 // По умолчанию выключено, чтобы существующим пользователям не добавлять новые API-запросы неожиданно.
 const getAiPhotoCheckEnabled = objectLink => Boolean(objectLink.aiPhotoCheckEnabled);
 
+// Для старых профилей звук договорных объявлений включён по умолчанию.
+const getAiContractPriceSoundEnabled = objectLink => objectLink.aiContractPriceSoundEnabled !== false;
+
 const maskAiApiKey = key => key.length <= 8 ? `${key.slice(0, 2)}…` : `${key.slice(0, 4)}…${key.slice(-4)}`;
 
 const getAiKeyboard = objectLink => {
@@ -773,51 +775,40 @@ const getAiKeyboard = objectLink => {
     const enabled = Boolean(objectLink.aiFilterEnabled);
     const keyboard = [];
 
+    if (!hasKeys) {
+        keyboard.push([{ text: `➕ Добавить API-ключ (${keys.length}/${MAX_GEMINI_API_KEYS})`, callback_data: 'ai_api' }]);
+        keyboard.push([{ text: 'ℹ️ Как получить API-ключ', callback_data: 'ai_help' }]);
+        return { reply_markup: { inline_keyboard: keyboard } };
+    }
+
+    keyboard.push([{
+        text: enabled ? '🔴 Выключить AI-фильтр' : '🟢 Включить AI-фильтр',
+        callback_data: 'ai_toggle'
+    }]);
+    keyboard.push([{ text: '✍️ Изменить кастомный промпт', callback_data: 'ai_prompt' }]);
+    keyboard.push([{
+        text: getAiSendRejected(objectLink) ? '🔇 Слать неподходящие: ВКЛ' : '🚫 Слать неподходящие: ВЫКЛ',
+        callback_data: 'ai_rejected_toggle'
+    }]);
+    keyboard.push([{
+        text: getAiShowExplanations(objectLink) ? '📝 Пояснения AI: ВКЛ' : '📝 Пояснения AI: ВЫКЛ',
+        callback_data: 'ai_explanations_toggle'
+    }]);
+    keyboard.push([{
+        text: getAiPhotoCheckEnabled(objectLink) ? '🖼 Проверка по фото: ВКЛ' : '🖼 Проверка по фото: ВЫКЛ',
+        callback_data: 'ai_photo_check_toggle'
+    }]);
+    keyboard.push([{
+        text: getAiContractPriceSoundEnabled(objectLink) ? '🔔 Звук договорной цены: ВКЛ' : '🔕 Звук договорной цены: ВЫКЛ',
+        callback_data: 'ai_contract_sound_toggle'
+    }]);
+
     if (keys.length < MAX_GEMINI_API_KEYS) {
-        keyboard.push([{ text: `➕ Добавить токен (${keys.length}/${MAX_GEMINI_API_KEYS})`, callback_data: 'ai_api' }]);
-    } else {
-        keyboard.push([{ text: `🔒 Лимит токенов (${keys.length}/${MAX_GEMINI_API_KEYS})`, callback_data: 'ai_max' }]);
+        keyboard.push([{ text: `➕ Добавить API-ключ (${keys.length}/${MAX_GEMINI_API_KEYS})`, callback_data: 'ai_api' }]);
     }
-
-    keyboard.push([{ text: `🗂 Управление токенами (${keys.length})`, callback_data: 'ai_tokens' }]);
-    keyboard.push([{ text: 'ℹ️ Как получить API-ключ', callback_data: 'ai_help' }]);
-    keyboard.push([{ text: '✨ Как сделать комфортнее проверку отсеивания обьявлений', callback_data: 'ai_audit_help' }]);
-
-    if (hasKeys) {
-        keyboard.push([{ text: '✍️ Изменить кастомный промпт', callback_data: 'ai_prompt' }]);
-
-        keyboard.push([{
-            text: getAiSendRejected(objectLink)
-                ? '🔇 Слать неподходящие: ВКЛ'
-                : '🚫 Слать неподходящие: ВЫКЛ',
-            callback_data: 'ai_rejected_toggle'
-        }]);
-
-        keyboard.push([{
-            text: getAiShowExplanations(objectLink)
-                ? '📝 Пояснения AI: ВКЛ'
-                : '📝 Пояснения AI: ВЫКЛ',
-            callback_data: 'ai_explanations_toggle'
-        }]);
-
-        keyboard.push([{
-            text: getAiPhotoCheckEnabled(objectLink)
-                ? '🖼 Проверка по фото: ВКЛ'
-                : '🖼 Проверка по фото: ВЫКЛ',
-            callback_data: 'ai_photo_check_toggle'
-        }]);
-
-        keyboard.push([{
-            text: enabled ? '🔴 Выключить AI-фильтр' : '🟢 Включить AI-фильтр',
-            callback_data: 'ai_toggle'
-        }]);
-    } else {
-        keyboard.push([{ text: '✍️ Кастомный промпт (нужен токен)', callback_data: 'ai_locked' }]);
-        keyboard.push([{ text: '🔒 Включение фильтра (нужен токен)', callback_data: 'ai_locked' }]);
-    }
-
+    keyboard.push([{ text: `🗂 Управление ключами (${keys.length})`, callback_data: 'ai_tokens' }]);
     keyboard.push([{ text: '📊 Отчёт о работе AI за последнюю неделю', callback_data: 'ai_weekly_report' }]);
-
+    keyboard.push([{ text: '✨ Настройка отдельного бота аудита', callback_data: 'ai_audit_help' }]);
     return { reply_markup: { inline_keyboard: keyboard } };
 };
 
@@ -853,45 +844,39 @@ const sendAiTokensPanel = (chatId, objectLink, messageId) => {
 const sendAiPanel = (chatId, objectLink, messageId) => {
     const keys = getAiApiKeys(objectLink);
     const hasKeys = keys.length > 0;
-
     const status = !hasKeys
-        ? 'Не настроен — токены не добавлены'
-        : (objectLink.aiFilterEnabled ? 'Включён' : 'Выключен');
+        ? 'Не настроен — действующий API-ключ не добавлен'
+        : (objectLink.aiAutoDisabled
+            ? 'Автоматически отключён из-за лимитов API'
+            : (objectLink.aiFilterEnabled ? 'Включён' : 'Выключен'));
 
-    const promptStatus = objectLink.aiCustomPrompt ? 'Пользовательский промпт' : 'Промпт по умолчанию';
-
-    const autoDisabledText = objectLink.aiAutoDisabled
-        ? '\n\n⚠️ <b>AI автоматически отключён:</b> все добавленные токены получили ошибки лимита. Когда лимиты восстановятся, включите фильтр вручную через /ai.'
-        : '';
-
-    const rejectedStatus = hasKeys
-        ? `\nНеподходящие объявления: <b>${getAiSendRejected(objectLink) ? 'отправлять без звука' : 'не отправлять'}</b>`
-        : '';
-
-    const explanationsStatus = hasKeys
-        ? `\nПояснения AI: <b>${getAiShowExplanations(objectLink) ? 'включены' : 'выключены'}</b>`
-        : '';
-
-    const photoCheckStatus = hasKeys
-        ? `\nПроверка по фото: <b>${getAiPhotoCheckEnabled(objectLink) ? 'включена' : 'выключена'}</b>`
-        : '';
-
-    const explanationText = !hasKeys
-        ? 'Добавьте API-токен, чтобы включить AI-фильтр.'
-        : (getAiPhotoCheckEnabled(objectLink)
+    let text;
+    if (!hasKeys) {
+        text = `<b>AI-фильтр объявлений (Gemini)</b>\n\nСтатус: <b>${status}</b>\nТокенов: <b>0/${MAX_GEMINI_API_KEYS}</b>\n\nЧтобы начать пользоваться AI-фильтром, добавьте действующий Gemini API-ключ. После его проверки станут доступны настройки промпта, фильтрации, фото, уведомлений и отчёты.`;
+    } else {
+        const promptStatus = objectLink.aiCustomPrompt ? 'Пользовательский промпт' : 'Промпт по умолчанию';
+        const autoDisabledText = objectLink.aiAutoDisabled
+            ? '\n\n⚠️ <b>AI автоматически отключён:</b> все добавленные токены получили ошибки лимита. Когда лимиты восстановятся, включите фильтр вручную через /ai.'
+            : '';
+        const rejectedStatus = `\nНеподходящие объявления: <b>${getAiSendRejected(objectLink) ? 'отправлять' : 'не отправлять'}</b>`;
+        const explanationsStatus = `\nПояснения AI: <b>${getAiShowExplanations(objectLink) ? 'включены' : 'выключены'}</b>`;
+        const photoCheckStatus = `\nПроверка по фото: <b>${getAiPhotoCheckEnabled(objectLink) ? 'включена' : 'выключена'}</b>`;
+        const contractSoundStatus = `\nЗвук договорной цены: <b>${getAiContractPriceSoundEnabled(objectLink) ? 'включён' : 'выключен'}</b>`;
+        const explanationText = getAiPhotoCheckEnabled(objectLink)
             ? 'Если AI не сможет уверенно оценить объявление по тексту, он запросит дополнительное исследование и проанализирует до 8 фотографий каждого выбранного объявления. Повторное исследование выполняется один раз.'
             : (getAiShowExplanations(objectLink)
                 ? 'Выполняется обычная одноэтапная проверка. Пока проверка по фото выключена, дополнительные запросы для исследования не выполняются. В объявлениях будут отображаться решение AI и краткое объяснение.'
-                : 'Пояснения к решениям отключены. Проверка по фото выключена, поэтому дополнительных исследовательских запросов не будет. Ошибки по-прежнему отмечаются кратко с кнопкой подробного отчёта.'));
+                : 'Пояснения к решениям отключены. Проверка по фото выключена, поэтому дополнительных исследовательских запросов не будет. Ошибки по-прежнему отмечаются кратко с кнопкой подробного отчёта.');
+        text = `<b>AI-фильтр объявлений (Gemini)</b>\n\nСтатус: <b>${status}</b>\nТокенов: <b>${keys.length}/${MAX_GEMINI_API_KEYS}</b>\nПромпт: <b>${promptStatus}</b>${rejectedStatus}${explanationsStatus}${photoCheckStatus}${contractSoundStatus}${autoDisabledText}\n\n${explanationText}`;
+    }
 
-    const text = `<b>AI-фильтр объявлений (Gemini)</b>\n\nСтатус: <b>${status}</b>\nТокенов: <b>${keys.length}/${MAX_GEMINI_API_KEYS}</b>\nПромпт: <b>${promptStatus}</b>${rejectedStatus}${explanationsStatus}${photoCheckStatus}${autoDisabledText}\n\n${explanationText}`;
-
+    const keyboard = getAiKeyboard(objectLink);
     if (messageId) {
-        bot.editMessageText(text, { chat_id: chatId, message_id: messageId, parse_mode: 'HTML', ...getAiKeyboard(objectLink) }).catch(() => {
-            bot.sendMessage(chatId, text, { parse_mode: 'HTML', ...getAiKeyboard(objectLink) });
+        bot.editMessageText(text, { chat_id: chatId, message_id: messageId, parse_mode: 'HTML', ...keyboard }).catch(() => {
+            bot.sendMessage(chatId, text, { parse_mode: 'HTML', ...keyboard });
         });
     } else {
-        bot.sendMessage(chatId, text, { parse_mode: 'HTML', ...getAiKeyboard(objectLink) });
+        bot.sendMessage(chatId, text, { parse_mode: 'HTML', ...keyboard });
     }
 };
 
@@ -2398,6 +2383,13 @@ async function sendNotification() {
                     }
                 }
 
+                for (const ad of linkArrForAlarms) {
+                    ad.contractPriceSoundEnabled = getAiContractPriceSoundEnabled(objectLink);
+                }
+
+                // Сначала один раз строим коллаж, затем оба бота используют один и тот же Buffer.
+                await prepareAdTelegramPhotos(linkArrForAlarms, 3);
+
                 secondBotAudit.sendAuditBatch(chatIDS[i], linkArrForAlarms)
                     .catch(error => console.error('Ошибка отправки пачки в аудит-бот:', error.message));
 
@@ -2410,67 +2402,70 @@ async function sendNotification() {
                 for (let j = 0; j < linkArrForAlarms.length; j++) {
                     const ad = linkArrForAlarms[j];
 
-                    const price = ad.priceByn === 0 ? 'Договорная' : `${ad.priceByn} BYN`;
                     const randomEmoji = EMOJIES[Math.floor(Math.random() * EMOJIES.length)];
+                    const escapeHtml = value => String(value ?? '')
+                        .replace(/&/g, '&amp;')
+                        .replace(/</g, '&lt;')
+                        .replace(/>/g, '&gt;')
+                        .replace(/\"/g, '&quot;')
+                        .replace(/'/g, '&#39;');
+                    const hasContractPrice = Number(ad.priceByn) === 0;
+                    const price = hasContractPrice ? 'Договорная' : `${ad.priceByn} BYN`;
+                    const adLink = /^https?:\/\//i.test(String(ad.link || '')) ? String(ad.link) : '';
+                    const title = escapeHtml(ad.title || 'Без названия');
+                    const linkedTitle = adLink ? `<a href="${escapeHtml(adLink)}">${title}</a>` : title;
+                    const sellerId = String(ad.sellerId || '').trim();
+                    const sellerUrl = sellerId ? `https://www.kufar.by/user/${encodeURIComponent(sellerId)}` : '';
+                    const sellerLine = sellerUrl
+                        ? `<a href="${sellerUrl}">Ссылка на продавца</a>`
+                        : 'Ссылка на продавца недоступна';
+                    const phoneStatus = ad.isPhone ? 'номер скрыт' : 'номер есть';
 
                     let aiInfo = '';
-
                     if (ad.aiError || ad.aiMark === '⚠️') {
-                        const reportUrl = details.getReportUrl(
-                            chatIDS[i],
-                            ad.aiReportId
-                        );
-
+                        const reportUrl = details.getReportUrl(chatIDS[i], ad.aiReportId);
                         aiInfo = reportUrl
-                            ? `⚠️ Ошибка AI. <a href="${reportUrl}">Открыть отчёт</a>\n\n`
-                            : '⚠️ Ошибка AI. Отчёт временно недоступен.\n\n';
+                            ? `⚠️ Ошибка AI. <a href="${escapeHtml(reportUrl)}">Открыть отчёт</a>`
+                            : '⚠️ Ошибка AI. Отчёт временно недоступен.';
                     } else if (getAiShowExplanations(objectLink) && ad.aiMark) {
                         const decisionTitle = ad.aiPhotoAnalyzed ? 'Решение AI (фото)' : 'Решение AI';
-                        aiInfo = `${decisionTitle}: ${ad.aiMark}\nПочему: ${ad.aiReason || 'Причина не указана'}\n\n`;
+                        aiInfo = `${decisionTitle}: ${escapeHtml(ad.aiMark)}\nПочему: ${escapeHtml(ad.aiReason || 'Причина не указана')}`;
                     }
 
-                    let messageString = `${aiInfo}${randomEmoji} ${ad.title || ''}\n\nОписание: ${String(ad.description || '').slice(0, 500)}\n\nОбласть: ${ad.stateTxt || '-'} / Город: ${ad.townTxt || '-'}\nЦена: ${price}\nКатегория: ${ad.categoryTxt || '-'}\nСсылка: ${ad.link || ''}`;
+                    const messageParts = [
+                        `${randomEmoji} ${linkedTitle}`,
+                        `Цена: ${escapeHtml(price)}`,
+                        `Описание: ${escapeHtml(String(ad.description || '').slice(0, 500))}`,
+                        `Область: ${escapeHtml(ad.stateTxt || '-')}${ad.townTxt ? ` / ${escapeHtml(ad.townTxt)}` : ''}`,
+                        `Категория: ${escapeHtml(ad.categoryTxt || '-')}`,
+                        `${sellerLine}, ${phoneStatus}`
+                    ];
+                    if (aiInfo) messageParts.push(aiInfo);
+                    const messageString = messageParts.join('\n\n').slice(0, 1000);
 
-                    messageString = messageString.slice(0, 1000);
-
-                    const media = (ad.img || []).slice(0, 9);
                     const isRejected = ad.aiMark === '❌';
-
+                    const isContractPriceMuted = hasContractPrice && !getAiContractPriceSoundEnabled(objectLink);
                     const messageOptions = {
                         parse_mode: 'HTML',
-                        disable_notification: isRejected
+                        disable_notification: isRejected || isContractPriceMuted,
+                        disable_web_page_preview: true
                     };
+                    const photo = await getAdTelegramPhoto(ad);
 
-                    if (media.length === 0) {
+                    if (!photo) {
                         bot.sendMessage(chatIDS[i], messageString, messageOptions)
                             .catch(error => console.error('Ошибка отправки текста:', error.message));
-
                         continue;
                     }
 
-                    if (media.length === 1) {
-                        bot.sendPhoto(chatIDS[i], media[0].media, {
-                            caption: messageString,
-                            ...messageOptions
-                        }).catch(error => console.error('Ошибка отправки фото:', error.message));
-                    } else {
-                        const mediaGroup = media.map((photo, index) => ({
-                            type: 'photo',
-                            media: photo.media,
-                            ...(index === 0
-                                ? {
-                                    caption: messageString,
-                                    parse_mode: 'HTML'
-                                }
-                                : {})
-                        }));
-
-                        bot.sendMediaGroup(chatIDS[i], mediaGroup, {
-                            disable_notification: isRejected
-                        }).catch(error => {
-                            console.error('Ошибка отправки альбома:', error.message);
-                        });
-                    }
+                    bot.sendPhoto(chatIDS[i], photo, {
+                        caption: messageString,
+                        ...messageOptions
+                    }).catch(error => {
+                        console.error('Ошибка отправки фотографии:', error.message);
+                        bot.sendMessage(chatIDS[i], messageString, messageOptions)
+                            .catch(fallbackError => console.error('Ошибка резервной отправки текста:', fallbackError.message));
+                    });
                 }
 
                 if (!aiQueueDetached) {
