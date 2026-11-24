@@ -6,24 +6,50 @@ const photoPromises = new WeakMap();
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 15000;
 
-
-// Настройки качества и разрешения коллажа
-function getEnvNumber(name, fallback, min, max) {
-    const value = Number.parseInt(process.env[name], 10);
-
-    if (!Number.isFinite(value)) return fallback;
-
-    return Math.min(max, Math.max(min, value));
-}
-
-
 const COLLAGE_TILE_WIDTH = 960;
 const COLLAGE_TILE_HEIGHT = 1280;
 const COLLAGE_GAP = 0;
-const COLLAGE_TILE_QUALITY = 100;
-const COLLAGE_OUTPUT_QUALITY = 100;
+const COLLAGE_TILE_QUALITY = 96;
+const COLLAGE_OUTPUT_QUALITY = 96;
+const COLLAGE_CHROMA_SUBSAMPLING = '4:4:4';
 const COLLAGE_MAX_COLUMNS = 3;
 
+const COLLAGE_PREPARE_CONCURRENCY = 2;
+const MAX_ACTIVE_COLLAGES = 2;
+const COLLAGE_IMAGE_WORKERS = 2;
+
+const MAX_TELEGRAM_PHOTO_BYTES = 9500000;
+const MAX_TELEGRAM_DIMENSION_SUM = 9800;
+
+let sharpInstance;
+let activeCollages = 0;
+const collageWaiters = [];
+
+function getSharp() {
+    if (!sharpInstance) sharpInstance = require('sharp');
+    return sharpInstance;
+}
+
+async function withCollageSlot(operation) {
+    if (activeCollages < MAX_ACTIVE_COLLAGES) {
+        activeCollages++;
+    } else {
+        await new Promise(resolve => collageWaiters.push(resolve));
+    }
+
+    try {
+        return await operation();
+    } finally {
+        // Передаём освободившийся слот следующей задаче, не уменьшая
+        // счётчик активных задач и не создавая окна для лишнего запуска.
+        const next = collageWaiters.shift();
+        if (next) {
+            next();
+        } else {
+            activeCollages--;
+        }
+    }
+}
 
 const getImageUrl = image => {
     if (typeof image === 'string') return image;
@@ -53,53 +79,134 @@ async function downloadImage(url) {
     }
 }
 
-async function createCollage(imageUrls) {
-    const downloaded = new Array(imageUrls.length);
+async function resizeTilesForTelegram(sharp, tileBuffers, tileWidth, tileHeight) {
     let nextIndex = 0;
-    const downloadWorkers = Math.min(4, imageUrls.length);
-    await Promise.all(Array.from({ length: downloadWorkers }, async () => {
-        while (nextIndex < imageUrls.length) {
+    const workerCount = Math.min(COLLAGE_IMAGE_WORKERS, tileBuffers.length);
+
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (nextIndex < tileBuffers.length) {
             const index = nextIndex++;
-            downloaded[index] = await downloadImage(imageUrls[index]);
+            tileBuffers[index] = await sharp(tileBuffers[index], { failOn: 'none' })
+                .resize(tileWidth, tileHeight, { fit: 'fill' })
+                .jpeg({
+                    quality: COLLAGE_TILE_QUALITY,
+                    chromaSubsampling: COLLAGE_CHROMA_SUBSAMPLING
+                })
+                .toBuffer();
         }
     }));
-    const buffers = downloaded.filter(Boolean);
+}
 
-    if (!buffers.length) return imageUrls[0] || EMPTY_IMAGE_URL;
-    if (buffers.length === 1) return buffers[0];
+async function fitTelegramPhotoSize(sharp, imageBuffer, width, height) {
+    if (imageBuffer.length <= MAX_TELEGRAM_PHOTO_BYTES) return imageBuffer;
 
-    // Sharp is loaded only when a real collage is needed.
-    const sharp = require('sharp');
+    let result = await sharp(imageBuffer)
+        .jpeg({ quality: 93, chromaSubsampling: '4:2:0' })
+        .toBuffer();
+
+    let currentWidth = width;
+    let currentHeight = height;
+
+    for (let attempt = 0; result.length > MAX_TELEGRAM_PHOTO_BYTES && attempt < 3; attempt++) {
+        const scale = Math.min(
+            0.95,
+            Math.sqrt(MAX_TELEGRAM_PHOTO_BYTES / result.length) * 0.92
+        );
+
+        currentWidth = Math.max(320, Math.floor(currentWidth * scale));
+        currentHeight = Math.max(320, Math.floor(currentHeight * scale));
+
+        result = await sharp(result)
+            .resize(currentWidth, currentHeight, { fit: 'fill' })
+            .jpeg({ quality: 91, chromaSubsampling: '4:2:0' })
+            .toBuffer();
+    }
+
+    return result.length <= MAX_TELEGRAM_PHOTO_BYTES ? result : null;
+}
+
+async function createCollageInternal(imageUrls) {
+    const sharp = getSharp();
+    const tileBuffers = new Array(imageUrls.length);
+    let nextIndex = 0;
+    let successfulCount = 0;
+    let onlyOriginalBuffer = null;
+
+    const workerCount = Math.min(COLLAGE_IMAGE_WORKERS, imageUrls.length);
+
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (nextIndex < imageUrls.length) {
+            const index = nextIndex++;
+            let originalBuffer = await downloadImage(imageUrls[index]);
+            if (!originalBuffer) continue;
+
+            try {
+                const tileBuffer = await sharp(originalBuffer, {
+                    failOn: 'none',
+                    limitInputPixels: 60000000
+                })
+                    .rotate()
+                    .resize(COLLAGE_TILE_WIDTH, COLLAGE_TILE_HEIGHT, {
+                        fit: 'contain',
+                        background: { r: 255, g: 255, b: 255, alpha: 1 }
+                    })
+                    .jpeg({
+                        quality: COLLAGE_TILE_QUALITY,
+                        chromaSubsampling: COLLAGE_CHROMA_SUBSAMPLING
+                    })
+                    .toBuffer();
+
+                if (!tileBuffer.length) continue;
+
+                tileBuffers[index] = tileBuffer;
+                successfulCount++;
+
+                if (successfulCount === 1) {
+                    onlyOriginalBuffer = originalBuffer;
+                } else {
+                    onlyOriginalBuffer = null;
+                }
+            } catch (_) {
+            } finally {
+                originalBuffer = null;
+            }
+        }
+    }));
+
+    const composites = tileBuffers.filter(Boolean);
+
+    if (!composites.length) return imageUrls[0] || EMPTY_IMAGE_URL;
+    if (composites.length === 1) return onlyOriginalBuffer || composites[0];
+
     const columns = Math.min(
         COLLAGE_MAX_COLUMNS,
-        Math.max(2, Math.ceil(Math.sqrt(buffers.length * 1.35)))
+        Math.max(2, Math.ceil(Math.sqrt(composites.length * 1.35)))
+    );
+    const rows = Math.ceil(composites.length / columns);
+
+    const baseWidth = columns * COLLAGE_TILE_WIDTH + (columns + 1) * COLLAGE_GAP;
+    const baseHeight = rows * COLLAGE_TILE_HEIGHT + (rows + 1) * COLLAGE_GAP;
+    const dimensionScale = Math.min(
+        1,
+        MAX_TELEGRAM_DIMENSION_SUM / (baseWidth + baseHeight)
     );
 
-    const rows = Math.ceil(buffers.length / columns);
+    const tileWidth = Math.max(1, Math.floor(COLLAGE_TILE_WIDTH * dimensionScale));
+    const tileHeight = Math.max(1, Math.floor(COLLAGE_TILE_HEIGHT * dimensionScale));
+    const width = columns * tileWidth + (columns + 1) * COLLAGE_GAP;
+    const height = rows * tileHeight + (rows + 1) * COLLAGE_GAP;
 
-    const tileWidth = COLLAGE_TILE_WIDTH;
-    const tileHeight = COLLAGE_TILE_HEIGHT;
-    const gap = COLLAGE_GAP;
-    const width = columns * tileWidth + (columns + 1) * gap;
-    const height = rows * tileHeight + (rows + 1) * gap;
+    if (dimensionScale < 1) {
+        await resizeTilesForTelegram(sharp, composites, tileWidth, tileHeight);
+    }
 
-    const composites = await Promise.all(buffers.map(async (buffer, index) => ({
-        input: await sharp(buffer, { failOn: 'none', limitInputPixels: 60000000 })
-            .rotate()
-            .resize(tileWidth, tileHeight, {
-                fit: 'contain',
-                background: { r: 255, g: 255, b: 255, alpha: 1 }
-            })
-            .jpeg({
-                quality: COLLAGE_TILE_QUALITY,
-                mozjpeg: true
-            })
-            .toBuffer(),
-        left: gap + (index % columns) * (tileWidth + gap),
-        top: gap + Math.floor(index / columns) * (tileHeight + gap)
-    })));
+    const positionedComposites = composites.map((input, index) => ({
+        input,
+        left: COLLAGE_GAP + (index % columns) * (tileWidth + COLLAGE_GAP),
+        top: COLLAGE_GAP + Math.floor(index / columns) * (tileHeight + COLLAGE_GAP)
+    }));
 
-    return sharp({
+    const collageBuffer = await sharp({
         create: {
             width,
             height,
@@ -107,12 +214,25 @@ async function createCollage(imageUrls) {
             background: { r: 245, g: 245, b: 245 }
         }
     })
-        .composite(composites)
+        .composite(positionedComposites)
         .jpeg({
             quality: COLLAGE_OUTPUT_QUALITY,
-            mozjpeg: true
+            chromaSubsampling: COLLAGE_CHROMA_SUBSAMPLING
         })
         .toBuffer();
+
+    const telegramReadyBuffer = await fitTelegramPhotoSize(
+        sharp,
+        collageBuffer,
+        width,
+        height
+    );
+
+    return telegramReadyBuffer || imageUrls[0] || EMPTY_IMAGE_URL;
+}
+
+async function createCollage(imageUrls) {
+    return withCollageSlot(() => createCollageInternal(imageUrls));
 }
 
 async function buildTelegramPhoto(ad) {
@@ -143,10 +263,17 @@ function getAdTelegramPhoto(ad) {
     return photoPromises.get(ad);
 }
 
-async function prepareAdTelegramPhotos(ads, concurrency = 3) {
+async function prepareAdTelegramPhotos(ads, concurrency = COLLAGE_PREPARE_CONCURRENCY) {
     const list = Array.isArray(ads) ? ads : [];
     let nextIndex = 0;
-    const workerCount = Math.min(Math.max(1, concurrency), list.length);
+    const requestedConcurrency = Number.isFinite(Number(concurrency))
+        ? Math.max(1, Math.floor(Number(concurrency)))
+        : COLLAGE_PREPARE_CONCURRENCY;
+    const workerCount = Math.min(
+        COLLAGE_PREPARE_CONCURRENCY,
+        requestedConcurrency,
+        list.length
+    );
 
     await Promise.all(Array.from({ length: workerCount }, async () => {
         while (nextIndex < list.length) {
