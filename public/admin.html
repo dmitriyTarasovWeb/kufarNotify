@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KUFAR NOTIFY — Администрирование</title>
+  <script>
+    (() => {
+      try {
+        const saved = localStorage.getItem('kn_admin_theme');
+        const theme = saved === 'dark' || saved === 'light'
+          ? saved
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme', theme);
+      } catch {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/admin.css">
+</head>
+<body>
+  <div id="auth-loading" class="auth-shell">
+    <div class="boot-spinner" aria-label="Загрузка"></div>
+  </div>
+
+  <div id="login-view" class="auth-shell" hidden>
+    <form id="login-form" class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-mark">KN</span>
+        <div>
+          <p class="eyebrow">KUFAR NOTIFY</p>
+          <h1>Панель администратора</h1>
+        </div>
+      </div>
+      <p class="muted">Войдите под своей учётной записью.</p>
+      <label>Логин
+        <input name="username" autocomplete="username" required>
+      </label>
+      <label>Пароль
+        <div class="password-field">
+          <input name="password" type="password" autocomplete="current-password" required>
+          <button type="button" class="password-toggle" aria-label="Показать пароль" aria-pressed="false"></button>
+        </div>
+      </label>
+      <button class="primary" type="submit">Войти</button>
+      <p id="login-error" class="error" role="alert" aria-live="assertive" hidden></p>
+      <p id="login-hint" class="hint" aria-live="polite" hidden></p>
+    </form>
+  </div>
+
+  <div id="app-view" class="app-shell" hidden>
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <span class="brand-mark small">KN</span>
+        <div>
+          <b>KUFAR NOTIFY</b>
+          <small>Администрирование</small>
+        </div>
+      </div>
+      <nav id="navigation">
+        <button data-tab="system" class="nav-item active" type="button">Обзор системы</button>
+        <button data-tab="users" class="nav-item" type="button">Пользователи</button>
+        <button data-tab="messages" class="nav-item" type="button">
+          <span>Сообщения</span>
+          <span id="nav-messages-count" class="nav-badge" hidden>0</span>
+        </button>
+        <button data-tab="admins" class="nav-item" type="button">Администрирование</button>
+        <button data-tab="constants" class="nav-item" type="button">Константы</button>
+        <button data-tab="backups" class="nav-item" type="button">Резервные копии</button>
+      </nav>
+      <div class="sidebar-bottom">
+        <div class="signed-in">
+          <span class="status-dot"></span>
+          <span id="account-name">Администратор</span>
+        </div>
+        <button id="password-button" class="nav-item subtle" type="button">Изменить пароль</button>
+        <button id="logout-button" class="nav-item subtle" type="button">Выйти</button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">CONTROL CENTER</p>
+          <h1 id="page-title">Обзор системы</h1>
+        </div>
+        <div class="topbar-meta">
+          <span id="role-chip" class="chip">admin</span>
+          <button id="theme-toggle" class="secondary icon-btn" type="button" aria-label="Переключить тему" title="Переключить тему"></button>
+          <button id="refresh-button" class="secondary" type="button">Обновить</button>
+        </div>
+      </header>
+
+      <div id="toast" class="toast" role="status"></div>
+
+      <section id="tab-system" class="tab-panel">
+        <div class="metrics-grid" id="system-cards"></div>
+        <div class="panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Состояние системы</h2>
+              <p class="muted">Текущая нагрузка, память, хранилище и сведения об окружении.</p>
+            </div>
+          </div>
+          <div id="system-details" class="detail-grid"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Журнал за последнюю неделю</h2>
+              <p class="muted">Показатели сгруппированы по часам.</p>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Час</th>
+                  <th>RAM процесса</th>
+                  <th>Heap</th>
+                  <th>Свободная RAM</th>
+                  <th>Load 1m</th>
+                  <th>Сетевые сбои</th>
+                </tr>
+              </thead>
+              <tbody id="logs-table"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-users" class="tab-panel" hidden>
+        <div class="metrics-grid five" id="users-summary"></div>
+        <div class="panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Пользователи</h2>
+              <p class="muted">Настройки, фильтры, статусы и доступы Telegram-пользователей.</p>
+            </div>
+            <div class="panel-actions">
+              <button id="users-export" class="secondary" type="button">Экспорт CSV</button>
+              <button id="users-refresh" class="secondary" type="button">Обновить список</button>
+            </div>
+          </div>
+          <div class="toolbar">
+            <input id="users-search" class="search-input" type="search" placeholder="Поиск по имени, @username или ID…">
+            <span id="selected-count" class="muted">Выбрано: 0</span>
+            <button id="bulk-block" class="danger-outline" type="button" disabled>Заблокировать</button>
+            <button id="bulk-clear" class="danger-outline" type="button" disabled>Очистить данные</button>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th class="col-check"><input id="select-all" type="checkbox" aria-label="Выбрать всех"></th>
+                  <th>Пользователь</th>
+                  <th>Telegram ID</th>
+                  <th>Фильтры</th>
+                  <th>Мониторинг</th>
+                  <th>AI</th>
+                  <th>Доступ</th>
+                </tr>
+              </thead>
+              <tbody id="users-table"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-messages" class="tab-panel" hidden>
+        <div class="panel chat-panel">
+          <div id="chat-shell" class="chat-shell">
+            <aside class="chat-sidebar">
+              <div class="chat-sidebar-head">
+                <input id="chat-search" class="search-input" type="search" placeholder="Поиск диалога…">
+                <button id="messages-refresh" class="secondary icon-btn" type="button" title="Обновить чаты">↻</button>
+              </div>
+              <div id="chat-list" class="chat-list"></div>
+            </aside>
+
+            <div class="chat-main">
+              <div class="chat-header">
+                <div class="chat-header-info">
+                  <button id="chat-back-btn" class="secondary chat-back-btn" type="button">← Чаты</button>
+                  <div>
+                    <h2 id="chat-active-title">Выберите диалог</h2>
+                    <p id="chat-active-sub" class="muted">Нажмите на чат слева, чтобы открыть переписку</p>
+                  </div>
+                </div>
+                <div class="chat-header-controls">
+                  <label class="poll-control" title="Интервал автоподгрузки сообщений в секундах (0 — выкл)">
+                    <span>Автообновление</span>
+                    <input id="chat-poll-interval" type="number" min="0" max="3600" step="1" value="10">
+                    <span>с</span>
+                  </label>
+                  <span id="chat-poll-status" class="poll-status">10 с</span>
+                  <button id="chat-open-user" class="secondary" type="button" hidden>Профиль</button>
+                </div>
+              </div>
+
+              <div id="chat-messages" class="chat-messages">
+                <div class="empty">Выберите диалог из списка слева.</div>
+              </div>
+
+              <form id="chat-composer" class="chat-composer" hidden>
+                <textarea id="chat-input" name="text" rows="1" placeholder="Написать сообщение… (Enter — отправить, Shift+Enter — новая строка)" required></textarea>
+                <button class="primary" type="submit">Отправить</button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-admins" class="tab-panel" hidden>
+        <div class="panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Учётные записи администраторов</h2>
+              <p class="muted">Создавать и удалять учётные записи может только главный администратор.</p>
+            </div>
+          </div>
+          <form id="admin-create-form" class="inline-form">
+            <label>Логин
+              <input name="username" minlength="3" maxlength="40" required>
+            </label>
+            <label>Пароль
+              <div class="password-field">
+                <input name="password" type="password" required>
+                <button type="button" class="password-toggle" aria-label="Показать пароль" aria-pressed="false"></button>
+              </div>
+            </label>
+            <button class="primary" type="submit">Создать учётную запись</button>
+          </form>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Логин</th>
+                  <th>Роль</th>
+                  <th>Создана</th>
+                  <th>Кем создана</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="admins-table"></tbody>
+            </table>
+          </div>
+          <p id="admin-permission-note" class="hint"></p>
+        </div>
+      </section>
+
+      <section id="tab-constants" class="tab-panel" hidden>
+        <div class="panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Константы приложения</h2>
+              <p class="muted">Изменяемые параметры применяются без перезапуска. Параметры запросов Kufar API доступны только для просмотра.</p>
+            </div>
+            <button id="save-constants" class="primary" type="button">Сохранить изменения</button>
+          </div>
+          <div id="constants-list" class="constant-groups"></div>
+        </div>
+      </section>
+
+      <section id="tab-backups" class="tab-panel" hidden>
+        <div class="panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Экспорт резервных копий</h2>
+              <p class="muted">ZIP содержит манифест, контрольные суммы и данные выбранной области.</p>
+            </div>
+          </div>
+          <div class="backup-actions">
+            <button data-export="users" class="secondary" type="button">Данные пользователей</button>
+            <button data-export="admins" class="secondary" type="button">Данные администраторов</button>
+            <button data-export="messages" class="secondary" type="button">История сообщений</button>
+            <button data-export="all" class="primary" type="button">Выгрузить все данные</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Восстановление</h2>
+              <p class="muted">Перед восстановлением будет автоматически создана защитная копия текущих данных. Архив проверяется до применения.</p>
+            </div>
+          </div>
+          <form id="restore-form" class="restore-form">
+            <input type="file" name="backup" accept=".zip,application/zip" required>
+            <label class="confirm-label">
+              <input type="checkbox" name="confirm" required>
+              Я понимаю, что восстановление изменит существующие данные.
+            </label>
+            <div>
+              <button class="danger" type="submit">Проверить и восстановить</button>
+            </div>
+          </form>
+        </div>
+        <div class="panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Сохранённые копии</h2>
+              <p class="muted">Автоматические защитные копии и резервные архивы.</p>
+            </div>
+            <button id="backups-refresh" class="secondary" type="button">Обновить</button>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Файл</th>
+                  <th>Дата</th>
+                  <th>Размер</th>
+                </tr>
+              </thead>
+              <tbody id="backups-table"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="user-dialog" class="modal">
+    <div id="user-dialog-content"></div>
+  </dialog>
+
+  <dialog id="password-dialog" class="modal modal-sm">
+    <div class="modal-head">
+      <h2>Изменить пароль</h2>
+      <button type="button" class="modal-x" data-close="password-dialog" aria-label="Закрыть">×</button>
+    </div>
+    <form id="password-form" class="stack-form">
+      <label>Текущий пароль
+        <div class="password-field">
+          <input name="currentPassword" type="password" required>
+          <button type="button" class="password-toggle" aria-label="Показать пароль" aria-pressed="false"></button>
+        </div>
+      </label>
+      <label>Новый пароль
+        <div class="password-field">
+          <input name="newPassword" type="password" required>
+          <button type="button" class="password-toggle" aria-label="Показать пароль" aria-pressed="false"></button>
+        </div>
+      </label>
+      <p id="password-error" class="error" hidden></p>
+      <div class="modal-actions">
+        <button type="button" class="secondary" data-close="password-dialog">Отмена</button>
+        <button class="primary" type="submit">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/admin.js" defer></script>
+</body>
+</html>

@@ -1,15 +1,23 @@
 require('dotenv').config();
 
 const secondBotAudit = require('./secondBot.js');
+const { sendPhotoWithRetry } = require('./telegramPhotoSender.js');
 const details = require('./details.js');
 const http = require('http');
-const PORT = process.env.PORT || 10000;
 
 const {
     API_PAGES_1_4,
     API_PAGE_TEMPLATE,
     NOT_EXIST,
     DIRECTORY_PATH,
+    DEFAULT_HTTP_PORT,
+    KUFAR_MONITORING_LOOP_INTERVAL_MS,
+    KUFAR_CATEGORY_GROUP_DIVISOR,
+    KUFAR_PRICE_MINOR_UNITS_PER_MAJOR,
+    REPORT_SECURITY_CONSTANTS,
+    HTTP_STATUS,
+    TIME_UNITS,
+    FILE_SIZE_UNITS,
     COMMANDS_STR,
     COMMANDS_ARR,
     EMOJIES,
@@ -27,6 +35,9 @@ const {
     EMPTY_IMAGE_URL,
     IMAGE_ENDPOINT
 } = require('./constants.js');
+
+const PORT = Number(process.env.PORT || DEFAULT_HTTP_PORT);
+const { getRuntimeNumber: getDefaultRuntimeNumber, getRuntimeConstant: getDefaultRuntimeConstant } = require('./runtimeConstants.js');
 
 const {
     categoriesOpts,
@@ -116,19 +127,40 @@ const {
     personalOptions
 } = require('./mainClass.js');
 
-const changeStateData = (stateId, townId, placeTxt, objectLink, chatId) => {
+const changeStateData = (stateId, townId, placeTxt, objectLink, chatId, messageId) => {
     objectLink.state = stateId;
     objectLink.town = townId;
     objectLink.placeTxt = placeTxt;
-    if (objectLink.isFilterActive === false) addFilter(objectLink, chatId);
+
+    if (Number.isInteger(objectLink.uiEditFilterIndex) && uiController) {
+        uiController.handleLegacySelectionComplete(chatId, objectLink, messageId, {
+            state: stateId, town: townId, placeTxt
+        });
+        return;
+    }
+
+    if (objectLink.isFilterActive === false) addFilter(objectLink, chatId, messageId);
 };
 
-const changeCategoryData = (categoryId, subcategoryId, categoryTxt, objectLink, chatId, bot) => {
+const changeCategoryData = (categoryId, subcategoryId, categoryTxt, objectLink, chatId, botInstance, messageId) => {
     objectLink.category = categoryId;
     objectLink.subCategory = subcategoryId;
     objectLink.categoryTxt = categoryTxt;
 
-    bot.sendMessage(chatId, '<b><i>Выберите область мониторинга:</i></b>', statesOpts);
+    let keyboard = statesOpts.reply_markup.inline_keyboard;
+    if (Number.isInteger(objectLink.uiEditFilterIndex)) {
+        keyboard = [...keyboard, [{ text: 'Отмена', callback_data: 'ui:cancel-category' }]];
+    }
+    const title = Number.isInteger(objectLink.uiEditFilterIndex)
+        ? '<b>ШАГ 2 ИЗ 2 — Регион</b>\n\nВыберите область или город.'
+        : (objectLink.menuFlow === 'create-filter' ? '<b>ШАГ 1 ИЗ 5 — Категория и локация</b>\n\nВыберите область или город.' : '<b><i>Выберите область мониторинга:</i></b>');
+    if (messageId) {
+        botInstance.editMessageText(title, {
+            chat_id: chatId, message_id: messageId, parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard }
+        }).catch(() => botInstance.sendMessage(chatId, title, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } }));
+    } else {
+        botInstance.sendMessage(chatId, title, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
+    }
 };
 
 const lodash = require('lodash');
@@ -136,34 +168,92 @@ const fs = require('fs');
 const path = require('path');
 
 // Sharp загружается лениво: если зависимость не установлена, бот продолжит работу, а фото-проверка перейдёт на текстовый анализ.
-const TelegramBot = require('node-telegram-bot-api');
+const TelegramBot = require('./telegramCompat.js');
 const { addUncaughtExceptionCaptureCallback } = require('process');
 const { getAdTelegramPhoto, prepareAdTelegramPhotos } = require('./adMedia.js');
+const { createUiController } = require('./uiController.js');
+const { createAdminServer } = require('./adminServer.js');
+const { createBackup, inspectBackup, restoreBackup } = require('./backup.js');
+const systemMetrics = require('./systemMetrics.js');
+const { InputFile } = require('grammy');
+const { getPublicBaseUrl, getAdminPanelUrl } = require('./publicUrls.js');
 
 details.initialize({
     directoryPath: DIRECTORY_PATH,
     reportDirectory: process.env.AI_REPORT_DIR || undefined,
-    baseUrl: process.env.AI_REPORT_BASE_URL || process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || '',
+    baseUrl: getPublicBaseUrl(),
     timezone: process.env.AI_REPORT_TIMEZONE || 'Europe/Minsk'
 });
 
-http.createServer((req, res) => {
-    if (details.handleHttpRequest(req, res)) return;
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('OK');
-}).listen(PORT, '0.0.0.0', () => {
+let adminServer = null;
+const httpServer = http.createServer((req, res) => {
+    try {
+        if (adminServer && adminServer.handleRequest(req, res)) return;
+        if (details.handleHttpRequest(req, res)) return;
+        res.writeHead(HTTP_STATUS.OK, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('KUFAR NOTIFY is running');
+    } catch (error) {
+        console.error('HTTP request failed:', error.message);
+        if (!res.headersSent) { res.writeHead(HTTP_STATUS.INTERNAL_SERVER_ERROR); res.end('Internal server error'); }
+        else res.destroy();
+    }
+});
+httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`HTTP-сервер запущен на порту ${PORT}`);
 });
 
 const classesExemplars = [];
 const chatIDS = [];
+let uiController = null;
 
 let adminIDS = new Set([OWNER_ID]);
 let timer = 0;
 
-const bot = new TelegramBot(process.env.TOKEN, { polling: { interval: 1000, autoStart: true } });
+const bot = new TelegramBot(process.env.TOKEN, { polling: { autoStart: true } });
+const filterInputSessions = new Map();
+const pendingTelegramImports = new Map();
+let maintenanceMode = false;
+let maintenanceGatePromise = Promise.resolve();
+let releaseMaintenanceGate = null;
 
-const MAX_GEMINI_API_KEYS = 5;
+const waitForMaintenanceRelease = async () => {
+    while (maintenanceMode) await maintenanceGatePromise;
+};
+
+const enterMaintenanceMode = async () => {
+    if (maintenanceMode) throw new Error('Операция резервного копирования уже выполняется.');
+    maintenanceMode = true;
+    maintenanceGatePromise = new Promise(resolve => { releaseMaintenanceGate = resolve; });
+    try {
+        await Promise.all([
+            bot.pauseUpdates(),
+            typeof secondBotAudit.pauseForMaintenance === 'function'
+                ? secondBotAudit.pauseForMaintenance()
+                : Promise.resolve()
+        ]);
+        await Promise.all([...userWriteQueues.values()].map(task => task.catch(() => {})));
+    } catch (error) {
+        await leaveMaintenanceMode();
+        throw error;
+    }
+};
+
+const leaveMaintenanceMode = async () => {
+    if (!maintenanceMode) return;
+    maintenanceMode = false;
+    const release = releaseMaintenanceGate;
+    releaseMaintenanceGate = null;
+    if (release) release();
+    if (typeof secondBotAudit.resumeFromMaintenance === 'function') secondBotAudit.resumeFromMaintenance();
+    bot.resumeUpdates();
+};
+
+systemMetrics.initialize(DIRECTORY_PATH);
+
+let MAX_GEMINI_API_KEYS = 5;
+const getRuntimeConstant = (key, fallback = getDefaultRuntimeConstant(key)) => adminServer ? (adminServer.getRuntimeConstants()[key] ?? fallback) : fallback;
+const getRuntimeNumber = (key, fallback = getDefaultRuntimeNumber(key)) => { const value = Number(getRuntimeConstant(key, fallback)); return Number.isFinite(value) ? value : fallback; };
+const runtimeMb = (key, fallback = getDefaultRuntimeNumber(key)) => getRuntimeNumber(key, fallback) * FILE_SIZE_UNITS.BYTES_PER_MEGABYTE;
 
 const GEMINI_MODELS = [
     'gemini-3.5-flash-lite',
@@ -230,7 +320,7 @@ function parseArr(arr) {
             isPhone: Boolean(short.phone_hidden),
             sellerId: short.account_id || '',
             remunerationType: short.remuneration_type,
-            priceByn: parseInt(short.price_byn) / 100,
+            priceByn: parseInt(short.price_byn) / KUFAR_PRICE_MINOR_UNITS_PER_MAJOR,
             title: short.subject,
             link: short.ad_link,
             description: findNotExist(short.body, NOT_EXIST),
@@ -266,10 +356,13 @@ async function startMonitoring() {
     let newObjects = [];
 
     while (true) {
-        await delay(1000);
+        await waitForMaintenanceRelease();
+        await delay(KUFAR_MONITORING_LOOP_INTERVAL_MS);
+        await waitForMaintenanceRelease();
 
         newObjects = [];
         newDataFirstPage = await getData();
+        await waitForMaintenanceRelease();
         if (!newDataFirstPage.length) continue;
 
         newObjects = findObjectsNotInArray(newDataFirstPage, oldDataFirstPage);
@@ -278,6 +371,7 @@ async function startMonitoring() {
             let firstTime = new Date().getTime();
 
             newDataSecondsPages = await getSecondPagesData(newObjects, CONCURRENCY, REGUEST_INTERVAL_START, REGUEST_INTERVAL_END);
+            await waitForMaintenanceRelease();
 
             oldDataFirstPage = newDataFirstPage;
 
@@ -290,105 +384,27 @@ async function startMonitoring() {
 }
 startMonitoring();
 
-const addFilter = (objectLink, chatId) => {
-    objectLink.isFilterActive = true;
-
-    if (objectLink.category === "") {
-        bot.sendMessage(chatId, "Сначала <b>добавьте категорию</b> для фильтра!\n/changecategory", { parse_mode: 'HTML' });
+const addFilter = (objectLink, chatId, messageId) => {
+    if (!objectLink.category) {
         objectLink.isFilterActive = false;
+        bot.sendMessage(chatId, 'Сначала выберите категорию для нового фильтра.');
         return;
     }
-
-    const obj = {
-        placeTxt: "", state: "", town: "", categoryTxt: "", category: "", subCategory: "", minPrice: 0, maxPrice: 0, tags: "", excludeTags: ""
-    };
-
-    let step = 1;
-
-    const processNextStep = async () => {
-        let errorStr = "<b>Некорректный ввод</b> данных. Попробуйте снова.\n<b>/addfilter</b>";
-
-        switch (step) {
-            case 1:
-                bot.sendMessage(chatId, "<b>Введите нижний порог цены:</b>\n(Если выберите от 0, то будут учитываться объявления с договорными ценами)", { parse_mode: 'HTML' });
-
-                bot.once('message', (message) => {
-                    if (COMMANDS_ARR.includes(message.text)) { objectLink.isFilterActive = false; return; }
-                    if (message.text === undefined) { bot.sendMessage(chatId, errorStr, { parse_mode: 'HTML' }); objectLink.isFilterActive = false; return; }
-
-                    obj.minPrice = parseInt(message.text.trim());
-
-                    if (!Number.isInteger(obj.minPrice) || obj.minPrice < 0) { bot.sendMessage(chatId, errorStr, { parse_mode: 'HTML' }); objectLink.isFilterActive = false; return; }
-
-                    step++;
-                    processNextStep();
-                });
-                break;
-
-            case 2:
-                bot.sendMessage(chatId, "<b>Введите верхний порог цены:</b>", { parse_mode: 'HTML' });
-
-                bot.once('message', (message) => {
-                    if (COMMANDS_ARR.includes(message.text)) { objectLink.isFilterActive = false; return; }
-                    if (message.text === undefined) { bot.sendMessage(chatId, errorStr, { parse_mode: 'HTML' }); objectLink.isFilterActive = false; return; }
-
-                    obj.maxPrice = parseInt(message.text.trim());
-
-                    if (!Number.isInteger(obj.maxPrice) || obj.minPrice > obj.maxPrice || obj.maxPrice <= 0) { bot.sendMessage(chatId, errorStr, { parse_mode: 'HTML' }); objectLink.isFilterActive = false; return; }
-
-                    step++;
-                    processNextStep();
-                });
-                break;
-
-            case 3:
-                bot.sendMessage(chatId, '<i><b>Введите теги</b> интересующих товаров.</i>\n<b>Пример: слово1;слово2;слово3;...</b>\n\nДля поиска по всем объявлениям в категории введите точку: "<b>.</b>"', { parse_mode: 'HTML' });
-
-                bot.once('message', (message) => {
-                    if (COMMANDS_ARR.includes(message.text)) { objectLink.isFilterActive = false; return; }
-                    if (message.text === undefined || !message.text.trim()) { bot.sendMessage(chatId, errorStr, { parse_mode: 'HTML' }); objectLink.isFilterActive = false; return; }
-
-                    obj.tags = message.text.trim() === "." ? "Поиск по всем объявлениям в категории" : message.text.trim();
-
-                    step++;
-                    processNextStep();
-                });
-                break;
-
-            case 4:
-                bot.sendMessage(chatId, '<i><b>Введите исключающие слова</b> через точку с запятой: слово1;слово2;слово3</i>\n\nЕсли исключения не нужны, введите точку: "<b>.</b>"', { parse_mode: 'HTML' });
-
-                bot.once('message', (message) => {
-                    if (COMMANDS_ARR.includes(message.text)) { objectLink.isFilterActive = false; return; }
-                    if (message.text === undefined || !message.text.trim()) { bot.sendMessage(chatId, errorStr, { parse_mode: 'HTML' }); objectLink.isFilterActive = false; return; }
-
-                    obj.excludeTags = message.text.trim() === "." ? "" : message.text.trim();
-
-                    const messageStr = objectLink.statusText === objectLink.statusesTxtObj.monitoringOff
-                        ? "<b>Новый фильтр успешно записан!</b>\n<b>/startmonitoring</b>"
-                        : "Новый фильтр <b>успешно записан!</b>\n<b>/infoaboutprogram</b>";
-
-                    bot.sendMessage(chatId, `${obj.tags === "Поиск по всем объявлениям в категории" ? 'Был выбран поиск <b>по всем объявлениям</b> в категории!\n\n' : ''}${messageStr}`, { parse_mode: 'HTML' });
-
-                    obj.categoryTxt = objectLink.categoryTxt;
-                    obj.category = objectLink.category;
-                    obj.subCategory = objectLink.subCategory;
-                    obj.placeTxt = objectLink.placeTxt;
-                    obj.state = objectLink.state;
-                    obj.town = objectLink.town;
-
-                    objectLink.filters.push(obj);
-                    writeUpdatesToFile(objectLink, chatId);
-                    objectLink.isFilterActive = false;
-                });
-                break;
-        }
-    };
-
-    processNextStep();
+    if (!uiController) {
+        objectLink.isFilterActive = false;
+        bot.sendMessage(chatId, 'Интерфейс ещё запускается. Попробуйте снова через несколько секунд.');
+        return;
+    }
+    objectLink.isFilterActive = true;
+    uiController.beginFilterWizard(chatId, objectLink, messageId).catch(error => {
+        objectLink.isFilterActive = false;
+        console.error('Ошибка запуска мастера создания фильтра:', error.message);
+        bot.sendMessage(chatId, 'Не удалось начать создание фильтра. Попробуйте ещё раз.');
+    });
 };
 
-bot.on('callback_query', (callbackQuery) => {
+bot.on('callback_query', async (callbackQuery) => {
+    if (uiController && await uiController.handleCallback(callbackQuery)) return;
     const action = callbackQuery.data;
     const msg = callbackQuery.message;
     const chatId = msg.chat.id;
@@ -405,23 +421,31 @@ bot.on('callback_query', (callbackQuery) => {
         bot.answerCallbackQuery(callbackQuery.id).catch(() => {});
 
         const actionsRequiringKey = new Set([
-            'ai_weekly_report', 'ai_audit_help', 'ai_tokens', 'ai_prompt',
+            'ai_weekly_report', 'ai_audit_help', 'ai_tokens',
             'ai_rejected_toggle', 'ai_explanations_toggle', 'ai_photo_check_toggle',
             'ai_contract_sound_toggle', 'ai_toggle'
         ]);
-        const isKeyManagementAction = /^ai_token_delete_\d+$/.test(action);
+        const isKeyManagementAction = /^ai_token_(?:manage|delete|delete_yes|rename)_\d+$/.test(action);
+        if (adminServer && !adminServer.getPermissions(chatId).aiAllowed && !['ai_cancel_input', 'ai_back'].includes(action)) {
+            objectLink.aiFilterEnabled = false;
+            writeUpdatesToFile(objectLink, chatId);
+            sendAiPanel(chatId, objectLink, msg.message_id);
+            return;
+        }
         if ((actionsRequiringKey.has(action) || isKeyManagementAction) && getAiApiKeys(objectLink).length === 0) {
             sendAiPanel(chatId, objectLink, msg.message_id);
             return;
         }
 
         if (action === 'ai_weekly_report') {
+            if (!adminServer.canViewReport(chatId)) { bot.sendMessage(chatId, 'У вас нет доступа к отчёту AI.'); return; }
             sendAiWeeklyReport(chatId).catch(error => console.error('Ошибка отправки AI-отчёта:', error.message));
             return;
         }
 
-        const adReportMatch = action.match(/^ai_report_([a-f0-9]{40})$/i);
+        const adReportMatch = action.match(new RegExp(`^ai_report_([a-f0-9]{${REPORT_SECURITY_CONSTANTS.PUBLIC_ID_HEX_LENGTH}})$`, 'i'));
         if (adReportMatch) {
+            if (!adminServer.canViewReport(chatId)) { bot.sendMessage(chatId, 'У вас нет доступа к подробным отчётам AI.'); return; }
             const reportEvent = details.getEvent(adReportMatch[1]);
             if (!reportEvent || String(reportEvent.chatId) !== String(chatId)) {
                 bot.sendMessage(chatId, 'Подробный отчёт не найден. Возможно, запись отсутствует в журнале.');
@@ -452,7 +476,21 @@ bot.on('callback_query', (callbackQuery) => {
         }
 
         if (action === 'ai_help') {
-            bot.sendMessage(chatId, '<b>Как получить Gemini API-ключ</b>\n\n1. Откройте <a href="https://aistudio.google.com/apikey">Google AI Studio — API keys</a>.\n2. Войдите в Google-аккаунт.\n3. Создайте API-ключ.\n4. Скопируйте его и отправьте боту через кнопку добавления токена.\n\nКлюч будет проверен тестовым запросом перед сохранением. Не отправляйте ключи посторонним.', { parse_mode: 'HTML', disable_web_page_preview: true });
+            bot.editMessageText('<b>Как получить Gemini API-токен</b>\n\n1. Откройте <a href="https://aistudio.google.com/apikey">Google AI Studio — API keys</a>.\n2. Войдите в Google-аккаунт.\n3. Создайте токен и скопируйте его.\n4. Вернитесь в бот и нажмите «Добавить токен».\n\nТокен проверяется тестовым запросом перед сохранением. Не передавайте его посторонним.', { chat_id: chatId, message_id: msg.message_id, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: { inline_keyboard: [[{ text: '⬅️ Назад', callback_data: 'ai_back' }]] } }).catch(() => {});
+            return;
+        }
+
+        if (action === 'ai_description') {
+            bot.editMessageText('<b>Как работает AI-фильтр</b>\n\nGemini дополнительно оценивает объявления, уже прошедшие обычные фильтры по категории, цене, словам и локации. Параметр «Слать неподходящие» управляет отображением отклонённых AI объявлений в основном чате. Бот-аудит показывает объявления, прошедшие обычные фильтры, включая отклонённые AI. Проверка по фото использует дополнительные обращения к модели и может увеличить задержку и расход лимитов.', { chat_id: chatId, message_id: msg.message_id, parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: '⬅️ Назад', callback_data: 'ai_back' }]] } }).catch(() => {});
+            return;
+        }
+
+        if (action === 'ai_cancel_input') {
+            objectLink.aiInputMode = '';
+            delete objectLink.aiInputMessageId;
+            delete objectLink.aiPendingTokenValue;
+            delete objectLink.aiPendingRenameIndex;
+            sendAiPanel(chatId, objectLink, msg.message_id);
             return;
         }
 
@@ -468,7 +506,9 @@ bot.on('callback_query', (callbackQuery) => {
             }
 
             objectLink.aiInputMode = 'apiKey';
-            bot.sendMessage(chatId, `Отправьте Gemini API-токен одним сообщением. Он будет проверен тестовым запросом и добавлен в список только при успешной проверке.\n\nДобавлено токенов: ${getAiApiKeys(objectLink).length}/${MAX_GEMINI_API_KEYS}.\nДля отмены отправьте /cancel.`);
+            objectLink.aiInputMessageId = msg.message_id;
+            const promptMessage = await bot.editMessageText(`Отправьте Gemini API-токен одним сообщением. Сначала он будет проверен, затем бот попросит задать ему название.\n\nДобавлено токенов: ${getAiApiKeys(objectLink).length}/${MAX_GEMINI_API_KEYS}.\nДля отмены нажмите кнопку или отправьте /c.`, { chat_id: chatId, message_id: msg.message_id, reply_markup: { inline_keyboard: [[{ text: 'Отмена', callback_data: 'ai_cancel_input' }]] } }).then(() => ({ message_id: msg.message_id })).catch(() => bot.sendMessage(chatId, 'Отправьте Gemini API-токен одним сообщением. Для отмены — /c.'));
+            objectLink.aiInputMessageId = promptMessage.message_id || msg.message_id;
             return;
         }
 
@@ -478,7 +518,30 @@ bot.on('callback_query', (callbackQuery) => {
         }
 
         if (action === 'ai_back') {
-            sendAiPanel(chatId, objectLink, msg.message_id);
+            objectLink.aiInputMode = '';
+            if (uiController) uiController.back(chatId, msg.message_id).catch(() => sendAiPanel(chatId, objectLink, msg.message_id));
+            else sendAiPanel(chatId, objectLink, msg.message_id);
+            return;
+        }
+
+        const tokenManageMatch = action.match(/^ai_token_manage_(\d+)$/);
+        if (tokenManageMatch) {
+            const tokenIndex = Number(tokenManageMatch[1]);
+            const keys = getAiApiKeys(objectLink);
+            if (!keys[tokenIndex]) { sendAiTokensPanel(chatId, objectLink, msg.message_id); return; }
+            const tokenName = objectLink.aiApiKeyNames && objectLink.aiApiKeyNames[tokenIndex] || `Токен ${tokenIndex + 1}`;
+            bot.editMessageText(`<b>${String(tokenName).replace(/[&<>]/g, '')}</b>\n\n${maskAiApiKey(keys[tokenIndex])}\n\nВыберите действие.`, { chat_id: chatId, message_id: msg.message_id, parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: '✏️ Изменить название', callback_data: `ai_token_rename_${tokenIndex}` }], [{ text: '🗑 Удалить токен', callback_data: `ai_token_delete_${tokenIndex}` }], [{ text: '⬅️ Назад', callback_data: 'ai_tokens' }]] } }).catch(() => {});
+            return;
+        }
+
+        const renameTokenMatch = action.match(/^ai_token_rename_(\d+)$/);
+        if (renameTokenMatch) {
+            const tokenIndex = Number(renameTokenMatch[1]);
+            if (!getAiApiKeys(objectLink)[tokenIndex]) { sendAiTokensPanel(chatId, objectLink, msg.message_id); return; }
+            objectLink.aiInputMode = 'tokenName';
+            objectLink.aiPendingRenameIndex = tokenIndex;
+            objectLink.aiInputMessageId = msg.message_id;
+            await bot.editMessageText('Введите новое название токена. Для отмены нажмите кнопку или отправьте /c.', { chat_id: chatId, message_id: msg.message_id, reply_markup: { inline_keyboard: [[{ text: 'Отмена', callback_data: 'ai_cancel_input' }]] } }).catch(() => {});
             return;
         }
 
@@ -493,9 +556,18 @@ bot.on('callback_query', (callbackQuery) => {
                 return;
             }
 
-            const currentIndex = Number.isInteger(objectLink.aiCurrentKeyIndex) ? objectLink.aiCurrentKeyIndex : 0;
+            bot.editMessageText(`Точно удалить токен «${String(objectLink.aiApiKeyNames && objectLink.aiApiKeyNames[tokenIndex] || `Токен ${tokenIndex + 1}`).replace(/[&<>]/g, '')}»?`, { chat_id: chatId, message_id: msg.message_id, reply_markup: { inline_keyboard: [[{ text: '✅ Да, удалить', callback_data: `ai_token_delete_yes_${tokenIndex}` }], [{ text: '❌ Отмена', callback_data: 'ai_tokens' }]] } }).catch(() => {});
+            return;
+        }
 
+        const deleteTokenYesMatch = action.match(/^ai_token_delete_yes_(\d+)$/);
+        if (deleteTokenYesMatch) {
+            const tokenIndex = Number(deleteTokenYesMatch[1]);
+            const keys = getAiApiKeys(objectLink);
+            if (tokenIndex < 0 || tokenIndex >= keys.length) { sendAiTokensPanel(chatId, objectLink, msg.message_id); return; }
+            const currentIndex = Number.isInteger(objectLink.aiCurrentKeyIndex) ? objectLink.aiCurrentKeyIndex : 0;
             keys.splice(tokenIndex, 1);
+            if (Array.isArray(objectLink.aiApiKeyNames)) objectLink.aiApiKeyNames.splice(tokenIndex, 1);
             objectLink.aiApiKeys = keys;
             delete objectLink.aiApiKey;
 
@@ -509,21 +581,22 @@ bot.on('callback_query', (callbackQuery) => {
                 objectLink.aiCurrentKeyIndex = 0;
             }
 
-            writeUpdatesToFile(objectLink, chatId);
-            if (keys.length === 0) sendAiPanel(chatId, objectLink, msg.message_id);
-            else sendAiTokensPanel(chatId, objectLink, msg.message_id);
+            await writeUpdatesToFile(objectLink, chatId);
+            await showTransientAiSuccess(chatId, objectLink, '✅ <b>Токен удалён.</b>', keys.length === 0 ? sendAiPanel : sendAiTokensPanel, msg.message_id);
             return;
         }
 
         if (action === 'ai_prompt') {
-
             objectLink.aiInputMode = 'prompt';
-            objectLink.aiPromptBuffer = '';
-
-            bot.sendMessage(chatId, 'Отправляйте новый промпт одним сообщением или несколькими частями. Все части будут объединены в один текст.\n\nКогда закончите, отправьте /saveprompt.\nДля восстановления промпта по умолчанию отправьте точку (.) и затем /saveprompt.\nДля отмены отправьте /cancel.')
-                .then(() => sendLongTelegramText(chatId, `Текущий промпт:\n${getAiPrompt(objectLink)}`))
-                .catch(error => console.error('Ошибка отправки промпта:', error.message));
-
+            objectLink.aiInputMessageId = msg.message_id;
+            const currentPrompt = String(objectLink.aiCustomPrompt || '');
+            if (currentPrompt && currentPrompt.length > getRuntimeNumber('promptDocumentThresholdCharacters')) {
+                bot.sendDocument(chatId, new InputFile(Buffer.from(currentPrompt, 'utf8'), 'current-prompt.txt'), { caption: 'Текущий промпт. Отправьте новый промпт одним сообщением или TXT-файлом.' }).catch(() => {});
+            }
+            const promptInstruction = await bot.editMessageText(`Отправьте новый промпт одним сообщением или приложите TXT-файл. Чтобы очистить промпт, отправьте точку (.). Промпты принимаются до ${getRuntimeNumber('maxPromptCharacters').toLocaleString('ru-RU')} символов. Для отмены — кнопка или /c.`, { chat_id: chatId, message_id: msg.message_id, reply_markup: { inline_keyboard: [[{ text: 'Отмена', callback_data: 'ai_cancel_input' }]] } })
+                .then(() => ({ message_id: msg.message_id }))
+                .catch(() => bot.sendMessage(chatId, 'Отправьте новый промпт одним сообщением или TXT-файлом. Для отмены — /c.'));
+            objectLink.aiInputMessageId = promptInstruction.message_id || msg.message_id;
             return;
         }
 
@@ -559,7 +632,7 @@ bot.on('callback_query', (callbackQuery) => {
         }
 
         if (action === 'ai_toggle') {
-
+            if (!String(objectLink.aiCustomPrompt || '').trim()) { bot.sendMessage(chatId, 'Сначала добавьте собственный промпт.'); return; }
             objectLink.aiFilterEnabled = !objectLink.aiFilterEnabled;
 
             if (objectLink.aiFilterEnabled) objectLink.aiAutoDisabled = false;
@@ -577,57 +650,79 @@ bot.on('callback_query', (callbackQuery) => {
     if (action === "с_Назад") { changeKeyboard("<i><b>Выберите категорию:</b></i>", categoriesButtons, chatId, msg.message_id, bot); return; }
     if (action === "s_Назад") { changeKeyboard("<i><b>Выберите область мониторинга:</b></i>", statesButtons, chatId, msg.message_id, bot); return; }
 
-    if (action === "s___Вся Беларусь") { changeStateData("", "", "Вся Беларусь", objectLink, chatId); return; }
+    if (action === "s___Вся Беларусь") { changeStateData("", "", "Вся Беларусь", objectLink, chatId, msg.message_id); return; }
 
-    if (str === "c___") changeKeyboard(...categoriesSwitch(action, objectLink), chatId, msg.message_id, bot);
+    if (str === "c___") {
+        const selection = categoriesSwitch(action, objectLink);
+        if (objectLink.menuFlow === 'create-filter') selection[0] = `<b>ШАГ 1 ИЗ 5 — ${selection[0].replace(/<[^>]*>/g, '')}</b>`;
+        changeKeyboard(...selection, chatId, msg.message_id, bot);
+    }
 
-    if (str === "с_01") changeCategoryData(...subCategories_01_Switch(action), objectLink, chatId, bot);
-    if (str === "с_02") changeCategoryData(...subCategories_02_Switch(action), objectLink, chatId, bot);
-    if (str === "с_15") changeCategoryData(...subCategories_15_Switch(action), objectLink, chatId, bot);
-    if (str === "с_16") changeCategoryData(...subCategories_16_Switch(action), objectLink, chatId, bot);
-    if (str === "с_17") changeCategoryData(...subCategories_17_Switch(action), objectLink, chatId, bot);
-    if (str === "с_05") changeCategoryData(...subCategories_05_Switch(action), objectLink, chatId, bot);
-    if (str === "с_08") changeCategoryData(...subCategories_08_Switch(action), objectLink, chatId, bot);
-    if (str === "с_19") changeCategoryData(...subCategories_19_Switch(action), objectLink, chatId, bot);
-    if (str === "с_18") changeCategoryData(...subCategories_18_Switch(action), objectLink, chatId, bot);
-    if (str === "с_12") changeCategoryData(...subCategories_12_Switch(action), objectLink, chatId, bot);
-    if (str === "с_21") changeCategoryData(...subCategories_21_Switch(action), objectLink, chatId, bot);
-    if (str === "с_03") changeCategoryData(...subCategories_03_Switch(action), objectLink, chatId, bot);
-    if (str === "с_14") changeCategoryData(...subCategories_14_Switch(action), objectLink, chatId, bot);
-    if (str === "с_10") changeCategoryData(...subCategories_10_Switch(action), objectLink, chatId, bot);
-    if (str === "с_04") changeCategoryData(...subCategories_04_Switch(action), objectLink, chatId, bot);
-    if (str === "с_09") changeCategoryData(...subCategories_09_Switch(action), objectLink, chatId, bot);
-    if (str === "с_11") changeCategoryData(...subCategories_11_Switch(action), objectLink, chatId, bot);
-    if (str === "с_20") changeCategoryData(...subCategories_20_Switch(action), objectLink, chatId, bot);
-    if (str === "с_06") changeCategoryData(...subCategories_06_Switch(action), objectLink, chatId, bot);
-    if (str === "с_13") changeCategoryData(...subCategories_13_Switch(action), objectLink, chatId, bot);
-    if (str === "с_07") changeCategoryData(...subCategories_07_Switch(action), objectLink, chatId, bot);
+    if (str === "с_01") changeCategoryData(...subCategories_01_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_02") changeCategoryData(...subCategories_02_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_15") changeCategoryData(...subCategories_15_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_16") changeCategoryData(...subCategories_16_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_17") changeCategoryData(...subCategories_17_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_05") changeCategoryData(...subCategories_05_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_08") changeCategoryData(...subCategories_08_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_19") changeCategoryData(...subCategories_19_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_18") changeCategoryData(...subCategories_18_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_12") changeCategoryData(...subCategories_12_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_21") changeCategoryData(...subCategories_21_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_03") changeCategoryData(...subCategories_03_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_14") changeCategoryData(...subCategories_14_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_10") changeCategoryData(...subCategories_10_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_04") changeCategoryData(...subCategories_04_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_09") changeCategoryData(...subCategories_09_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_11") changeCategoryData(...subCategories_11_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_20") changeCategoryData(...subCategories_20_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_06") changeCategoryData(...subCategories_06_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_13") changeCategoryData(...subCategories_13_Switch(action), objectLink, chatId, bot, msg.message_id);
+    if (str === "с_07") changeCategoryData(...subCategories_07_Switch(action), objectLink, chatId, bot, msg.message_id);
 
-    if (str === "s___") changeKeyboard(...statesSwitch(action, objectLink), chatId, msg.message_id, bot);
+    if (str === "s___") {
+        const selection = statesSwitch(action, objectLink);
+        if (objectLink.menuFlow === 'create-filter') selection[0] = `<b>ШАГ 1 ИЗ 5 — ${selection[0]}</b>`;
+        if (Number.isInteger(objectLink.uiEditFilterIndex)) selection[1] = [...selection[1], [{ text: 'Отмена', callback_data: 'ui:cancel-category' }]];
+        changeKeyboard(...selection, chatId, msg.message_id, bot);
+    }
 
-    if (str === "s_07") changeStateData(...subStatesMinskSwitch(action), objectLink, chatId);
-    if (str === "s_01") changeStateData(...subStatesBrestskayaSwitch(action), objectLink, chatId);
-    if (str === "s_02") changeStateData(...subStatesGomelskayaSwitch(action), objectLink, chatId);
-    if (str === "s_03") changeStateData(...subStatesGrodnenskayaSwitch(action), objectLink, chatId);
-    if (str === "s_04") changeStateData(...subStatesMogilevskayaSwitch(action), objectLink, chatId);
-    if (str === "s_05") changeStateData(...subStatesMinskayaSwitch(action), objectLink, chatId);
-    if (str === "s_06") changeStateData(...subStatesVitebskayaSwitch(action), objectLink, chatId);
+    if (str === "s_07") changeStateData(...subStatesMinskSwitch(action), objectLink, chatId, msg.message_id);
+    if (str === "s_01") changeStateData(...subStatesBrestskayaSwitch(action), objectLink, chatId, msg.message_id);
+    if (str === "s_02") changeStateData(...subStatesGomelskayaSwitch(action), objectLink, chatId, msg.message_id);
+    if (str === "s_03") changeStateData(...subStatesGrodnenskayaSwitch(action), objectLink, chatId, msg.message_id);
+    if (str === "s_04") changeStateData(...subStatesMogilevskayaSwitch(action), objectLink, chatId, msg.message_id);
+    if (str === "s_05") changeStateData(...subStatesMinskayaSwitch(action), objectLink, chatId, msg.message_id);
+    if (str === "s_06") changeStateData(...subStatesVitebskayaSwitch(action), objectLink, chatId, msg.message_id);
 });
 
+const userWriteQueues = new Map();
 const writeUpdatesToFile = (objectLink, chatId) => {
     fs.mkdirSync(DIRECTORY_PATH, { recursive: true });
-    const jsonData = JSON.stringify(objectLink, null, 2);
-
     const filePath = path.join(DIRECTORY_PATH, `${chatId}.json`);
-
-    fs.writeFile(filePath, jsonData, (err) => {
-        if (err) { console.error('Ошибка записи в файл:', err); return; }
+    const previous = userWriteQueues.get(String(chatId)) || Promise.resolve();
+    const next = previous.catch(() => {}).then(async () => {
+        const jsonData = JSON.stringify(objectLink, null, 2);
+        const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        await fs.promises.writeFile(tempPath, jsonData, { encoding: 'utf8', mode: 0o600 });
+        await fs.promises.rename(tempPath, filePath);
+    }).catch(error => {
+        console.error(`Ошибка атомарного сохранения пользователя ${chatId}:`, error.message);
+        throw error;
     });
+    userWriteQueues.set(String(chatId), next);
+    next.finally(() => { if (userWriteQueues.get(String(chatId)) === next) userWriteQueues.delete(String(chatId)); }).catch(() => {});
+    return next;
 };
 
-const readDataFromFiles = () => {
+const readDataFromFiles = ({ reset = false } = {}) => {
     try {
         fs.mkdirSync(DIRECTORY_PATH, { recursive: true });
+        if (reset) {
+            chatIDS.length = 0;
+            classesExemplars.length = 0;
+            adminIDS = new Set([OWNER_ID]);
+        }
 
         if (fs.existsSync(ADMINS_FILE)) {
             const savedAdmins = JSON.parse(fs.readFileSync(ADMINS_FILE, 'utf8'));
@@ -673,7 +768,7 @@ const readDataFromFiles = () => {
                         .filter(key => typeof key === 'string')
                         .map(key => key.trim())
                         .filter(Boolean)
-                )].slice(0, MAX_GEMINI_API_KEYS);
+                )].slice(0, getRuntimeNumber('maxGeminiApiKeys'));
 
                 exemplar.aiCurrentKeyIndex = Number.isInteger(parsedJson.aiCurrentKeyIndex) ? parsedJson.aiCurrentKeyIndex : 0;
 
@@ -689,10 +784,15 @@ const readDataFromFiles = () => {
 
                 exemplar.aiAutoDisabled = Boolean(parsedJson.aiAutoDisabled);
                 exemplar.aiCustomPrompt = parsedJson.aiCustomPrompt || '';
+                exemplar.aiApiKeyNames = Array.isArray(parsedJson.aiApiKeyNames) ? parsedJson.aiApiKeyNames.slice(0, exemplar.aiApiKeys.length).map(value => String(value || '').slice(0, getRuntimeNumber('maxGeminiTokenNameLength'))) : [];
+                while (exemplar.aiApiKeyNames.length < exemplar.aiApiKeys.length) exemplar.aiApiKeyNames.push(`Токен ${exemplar.aiApiKeyNames.length + 1}`);
+                exemplar.profile = parsedJson.profile && typeof parsedJson.profile === 'object' ? parsedJson.profile : {};
+                exemplar.createdAt = parsedJson.createdAt || new Date().toISOString();
+                exemplar.adminBlocked = Boolean(parsedJson.adminBlocked);
                 exemplar.aiFilterEnabled = Boolean(parsedJson.aiFilterEnabled && exemplar.aiApiKeys.length);
 
-                exemplar.aiSendRejected = parsedJson.aiSendRejected === undefined ? true : Boolean(parsedJson.aiSendRejected);
-                exemplar.aiShowExplanations = parsedJson.aiShowExplanations === undefined ? true : Boolean(parsedJson.aiShowExplanations);
+                exemplar.aiSendRejected = Boolean(parsedJson.aiSendRejected);
+                exemplar.aiShowExplanations = Boolean(parsedJson.aiShowExplanations);
                 exemplar.aiPhotoCheckEnabled = Boolean(parsedJson.aiPhotoCheckEnabled);
                 exemplar.aiContractPriceSoundEnabled = parsedJson.aiContractPriceSoundEnabled !== false;
 
@@ -736,7 +836,7 @@ const getAiApiKeys = objectLink => {
 
 const getAiPrompt = objectLink => String(objectLink.aiCustomPrompt || DEFAULT_AI_PROMPT).trim();
 
-const sendLongTelegramText = async (chatId, text, chunkSize = 3500) => {
+const sendLongTelegramText = async (chatId, text, chunkSize = getRuntimeNumber('telegramTextChunkSize')) => {
     let remaining = String(text || '');
 
     while (remaining.length > 0) {
@@ -753,13 +853,13 @@ const sendLongTelegramText = async (chatId, text, chunkSize = 3500) => {
 
         await bot.sendMessage(chatId, part);
 
-        if (remaining.length > 0) await delay(1100);
+        if (remaining.length > 0) await delay(getRuntimeNumber('telegramTextChunkDelayMs'));
     }
 };
 
-const getAiSendRejected = objectLink => objectLink.aiSendRejected === undefined ? true : Boolean(objectLink.aiSendRejected);
+const getAiSendRejected = objectLink => Boolean(objectLink.aiSendRejected);
 
-const getAiShowExplanations = objectLink => objectLink.aiShowExplanations === undefined ? true : Boolean(objectLink.aiShowExplanations);
+const getAiShowExplanations = objectLink => Boolean(objectLink.aiShowExplanations);
 
 // По умолчанию выключено, чтобы существующим пользователям не добавлять новые API-запросы неожиданно.
 const getAiPhotoCheckEnabled = objectLink => Boolean(objectLink.aiPhotoCheckEnabled);
@@ -769,115 +869,122 @@ const getAiContractPriceSoundEnabled = objectLink => objectLink.aiContractPriceS
 
 const maskAiApiKey = key => key.length <= 8 ? `${key.slice(0, 2)}…` : `${key.slice(0, 4)}…${key.slice(-4)}`;
 
-const getAiKeyboard = objectLink => {
+const getAiKeyboard = (objectLink, chatId) => {
     const keys = getAiApiKeys(objectLink);
     const hasKeys = keys.length > 0;
+    const hasPrompt = Boolean(String(objectLink.aiCustomPrompt || '').trim());
     const enabled = Boolean(objectLink.aiFilterEnabled);
     const keyboard = [];
 
-    if (!hasKeys) {
-        keyboard.push([{ text: `➕ Добавить API-ключ (${keys.length}/${MAX_GEMINI_API_KEYS})`, callback_data: 'ai_api' }]);
-        keyboard.push([{ text: 'ℹ️ Как получить API-ключ', callback_data: 'ai_help' }]);
-        return { reply_markup: { inline_keyboard: keyboard } };
+    if (adminServer && !adminServer.getPermissions(chatId).aiAllowed) {
+        return { reply_markup: { inline_keyboard: [[{ text: '⬅️ Назад', callback_data: 'ai_back' }]] } };
     }
 
-    keyboard.push([{
-        text: enabled ? '🔴 Выключить AI-фильтр' : '🟢 Включить AI-фильтр',
-        callback_data: 'ai_toggle'
-    }]);
-    keyboard.push([{ text: '✍️ Изменить кастомный промпт', callback_data: 'ai_prompt' }]);
-    keyboard.push([{
-        text: getAiSendRejected(objectLink) ? '🔇 Слать неподходящие: ВКЛ' : '🚫 Слать неподходящие: ВЫКЛ',
-        callback_data: 'ai_rejected_toggle'
-    }]);
-    keyboard.push([{
-        text: getAiShowExplanations(objectLink) ? '📝 Пояснения AI: ВКЛ' : '📝 Пояснения AI: ВЫКЛ',
-        callback_data: 'ai_explanations_toggle'
-    }]);
-    keyboard.push([{
-        text: getAiPhotoCheckEnabled(objectLink) ? '🖼 Проверка по фото: ВКЛ' : '🖼 Проверка по фото: ВЫКЛ',
-        callback_data: 'ai_photo_check_toggle'
-    }]);
-    keyboard.push([{
-        text: getAiContractPriceSoundEnabled(objectLink) ? '🔔 Звук договорной цены: ВКЛ' : '🔕 Звук договорной цены: ВЫКЛ',
-        callback_data: 'ai_contract_sound_toggle'
-    }]);
+    if (!hasKeys) keyboard.push([{ text: `➕ Добавить токен (${keys.length}/${MAX_GEMINI_API_KEYS})`, callback_data: 'ai_api' }]);
+    if (!hasPrompt) keyboard.push([{ text: '✍️ Добавить промпт', callback_data: 'ai_prompt' }]);
+    if (!hasKeys) keyboard.push([{ text: 'ℹ️ Как получить токен', callback_data: 'ai_help' }]);
 
-    if (keys.length < MAX_GEMINI_API_KEYS) {
-        keyboard.push([{ text: `➕ Добавить API-ключ (${keys.length}/${MAX_GEMINI_API_KEYS})`, callback_data: 'ai_api' }]);
+    if (hasKeys && hasPrompt) {
+        keyboard.push([{ text: enabled ? '🔴 Выключить AI-фильтр' : '🟢 Включить AI-фильтр', callback_data: 'ai_toggle' }]);
+        keyboard.push([
+            { text: '✍️ Изменить промпт', callback_data: 'ai_prompt' },
+            { text: '🗂 Управление токенами', callback_data: 'ai_tokens' }
+        ]);
+        keyboard.push([
+            { text: getAiSendRejected(objectLink) ? '🔇 Неподходящие: ВКЛ' : '🚫 Неподходящие: ВЫКЛ', callback_data: 'ai_rejected_toggle' },
+            { text: getAiShowExplanations(objectLink) ? '📝 Пояснения: ВКЛ' : '📝 Пояснения: ВЫКЛ', callback_data: 'ai_explanations_toggle' }
+        ]);
+        keyboard.push([
+            { text: getAiPhotoCheckEnabled(objectLink) ? '🖼 Фото: ВКЛ' : '🖼 Фото: ВЫКЛ', callback_data: 'ai_photo_check_toggle' },
+            { text: getAiContractPriceSoundEnabled(objectLink) ? '🔔 Договорная: ВКЛ' : '🔕 Договорная: ВЫКЛ', callback_data: 'ai_contract_sound_toggle' }
+        ]);
+        if (adminServer && adminServer.canViewReport(chatId)) {
+            keyboard.push([{ text: '📊 Отчёт о работе AI', callback_data: 'ai_weekly_report' }]);
+        }
+        keyboard.push([
+            { text: '🤖 Бот-аудит', callback_data: 'ui:audit' },
+            { text: 'ℹ️ О настройках AI', callback_data: 'ai_description' }
+        ]);
+    } else if (hasKeys && !hasPrompt) {
+        keyboard.push([{ text: '🗂 Управление токенами', callback_data: 'ai_tokens' }]);
+    } else if (!hasKeys && hasPrompt) {
+        keyboard.push([{ text: '➕ Добавить токен', callback_data: 'ai_api' }]);
+        keyboard.push([{ text: '✍️ Изменить промпт', callback_data: 'ai_prompt' }]);
     }
-    keyboard.push([{ text: `🗂 Управление ключами (${keys.length})`, callback_data: 'ai_tokens' }]);
-    keyboard.push([{ text: '📊 Отчёт о работе AI за последнюю неделю', callback_data: 'ai_weekly_report' }]);
-    keyboard.push([{ text: '✨ Настройка отдельного бота аудита', callback_data: 'ai_audit_help' }]);
+
+    // После полной настройки токены добавляются только через «Управление токенами».
+    if (hasKeys && !hasPrompt && keys.length < MAX_GEMINI_API_KEYS) {
+        keyboard.push([{ text: `➕ Добавить токен (${keys.length}/${MAX_GEMINI_API_KEYS})`, callback_data: 'ai_api' }]);
+    }
+    keyboard.push([{ text: '⬅️ Назад', callback_data: 'ai_back' }]);
     return { reply_markup: { inline_keyboard: keyboard } };
 };
-
 const sendAiTokensPanel = (chatId, objectLink, messageId) => {
     const keys = getAiApiKeys(objectLink);
-
+    const names = Array.isArray(objectLink.aiApiKeyNames) ? objectLink.aiApiKeyNames : [];
     const currentIndex = keys.length
         ? ((Number.isInteger(objectLink.aiCurrentKeyIndex) ? objectLink.aiCurrentKeyIndex : 0) % keys.length + keys.length) % keys.length
         : -1;
-
-    const text = `<b>Управление Gemini-токенами</b>\n\nДобавлено токенов: <b>${keys.length}/${MAX_GEMINI_API_KEYS}</b>\n\n${keys.length ? 'Нажмите на нужный токен, чтобы удалить его. Полные значения ключей не отображаются.' : 'Токены пока не добавлены.'}\n\n▶️ — токен, с которого начнётся следующий запрос.`;
-
+    const text = `<b>Управление Gemini-токенами</b>\n\nДобавлено токенов: <b>${keys.length}/${MAX_GEMINI_API_KEYS}</b>\n\nВыберите токен, чтобы изменить его название или удалить. Полные значения ключей не отображаются.`;
     const keyboard = keys.map((key, index) => [{
-        text: `${index === currentIndex ? '▶️ ' : ''}🗑 Удалить токен ${index + 1} (${maskAiApiKey(key)})`,
-        callback_data: `ai_token_delete_${index}`
+        text: `${index === currentIndex ? '▶️ ' : ''}${String(names[index] || `Токен ${index + 1}`).slice(0, getRuntimeNumber('maxGeminiTokenNameDisplayLength'))} (${maskAiApiKey(key)})`,
+        callback_data: `ai_token_manage_${index}`
     }]);
-
     if (keys.length < MAX_GEMINI_API_KEYS) keyboard.push([{ text: '➕ Добавить токен', callback_data: 'ai_api' }]);
-
-    keyboard.push([{ text: '⬅️ Назад к AI-фильтру', callback_data: 'ai_back' }]);
-
+    keyboard.push([{ text: '⬅️ Назад', callback_data: 'ai_back' }]);
     const options = { chat_id: chatId, parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } };
-
-    if (messageId) {
-        bot.editMessageText(text, { ...options, message_id: messageId }).catch(() => {
-            bot.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
-        });
-    } else {
-        bot.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
-    }
+    if (messageId) return bot.editMessageText(text, { ...options, message_id: messageId }).then(() => ({ message_id: messageId })).catch(() => bot.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } }));
+    return bot.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
 };
-
 const sendAiPanel = (chatId, objectLink, messageId) => {
     const keys = getAiApiKeys(objectLink);
     const hasKeys = keys.length > 0;
-    const status = !hasKeys
-        ? 'Не настроен — действующий API-ключ не добавлен'
-        : (objectLink.aiAutoDisabled
-            ? 'Автоматически отключён из-за лимитов API'
-            : (objectLink.aiFilterEnabled ? 'Включён' : 'Выключен'));
-
+    const hasPrompt = Boolean(String(objectLink.aiCustomPrompt || '').trim());
+    const allowed = !adminServer || adminServer.getPermissions(chatId).aiAllowed;
+    const status = !allowed ? 'Доступ к AI ограничен администратором'
+        : (!hasKeys || !hasPrompt ? 'Не настроен'
+            : (objectLink.aiAutoDisabled ? '⚠️ Проблемы с API'
+                : (objectLink.aiFilterEnabled ? '🟢 Запущен' : '⏸️ Остановлен')));
     let text;
-    if (!hasKeys) {
-        text = `<b>AI-фильтр объявлений (Gemini)</b>\n\nСтатус: <b>${status}</b>\nТокенов: <b>0/${MAX_GEMINI_API_KEYS}</b>\n\nЧтобы начать пользоваться AI-фильтром, добавьте действующий Gemini API-ключ. После его проверки станут доступны настройки промпта, фильтрации, фото, уведомлений и отчёты.`;
+    if (!allowed) {
+        text = `<b>AI-фильтр объявлений</b>\n\nСтатус: <b>${status}</b>\nДля этого пользователя AI отключён в настройках доступа.`;
     } else {
-        const promptStatus = objectLink.aiCustomPrompt ? 'Пользовательский промпт' : 'Промпт по умолчанию';
-        const autoDisabledText = objectLink.aiAutoDisabled
-            ? '\n\n⚠️ <b>AI автоматически отключён:</b> все добавленные токены получили ошибки лимита. Когда лимиты восстановятся, включите фильтр вручную через /ai.'
-            : '';
-        const rejectedStatus = `\nНеподходящие объявления: <b>${getAiSendRejected(objectLink) ? 'отправлять' : 'не отправлять'}</b>`;
-        const explanationsStatus = `\nПояснения AI: <b>${getAiShowExplanations(objectLink) ? 'включены' : 'выключены'}</b>`;
-        const photoCheckStatus = `\nПроверка по фото: <b>${getAiPhotoCheckEnabled(objectLink) ? 'включена' : 'выключена'}</b>`;
-        const contractSoundStatus = `\nЗвук договорной цены: <b>${getAiContractPriceSoundEnabled(objectLink) ? 'включён' : 'выключен'}</b>`;
-        const explanationText = getAiPhotoCheckEnabled(objectLink)
-            ? 'Если AI не сможет уверенно оценить объявление по тексту, он запросит дополнительное исследование и проанализирует до 8 фотографий каждого выбранного объявления. Повторное исследование выполняется один раз.'
-            : (getAiShowExplanations(objectLink)
-                ? 'Выполняется обычная одноэтапная проверка. Пока проверка по фото выключена, дополнительные запросы для исследования не выполняются. В объявлениях будут отображаться решение AI и краткое объяснение.'
-                : 'Пояснения к решениям отключены. Проверка по фото выключена, поэтому дополнительных исследовательских запросов не будет. Ошибки по-прежнему отмечаются кратко с кнопкой подробного отчёта.');
-        text = `<b>AI-фильтр объявлений (Gemini)</b>\n\nСтатус: <b>${status}</b>\nТокенов: <b>${keys.length}/${MAX_GEMINI_API_KEYS}</b>\nПромпт: <b>${promptStatus}</b>${rejectedStatus}${explanationsStatus}${photoCheckStatus}${contractSoundStatus}${autoDisabledText}\n\n${explanationText}`;
+        const promptStatus = hasPrompt ? 'Пользовательский промпт добавлен' : 'Промпт ещё не добавлен';
+        const setup = !hasKeys && !hasPrompt
+            ? 'Для начала добавьте Gemini API-токен и промпт. Токен проверяется до сохранения.'
+            : (!hasKeys ? 'Добавьте Gemini API-токен. После проверки станет доступно включение фильтра.'
+                : (!hasPrompt ? 'Добавьте промпт одним сообщением или TXT-файлом. До этого AI-фильтр не запускается.' : 'Настройте режим уведомлений и дополнительные проверки.'));
+        const settings = hasKeys && hasPrompt
+            ? `\nНеподходящие объявления: <b>${getAiSendRejected(objectLink) ? 'отправлять' : 'не отправлять'}</b>\nПояснения AI: <b>${getAiShowExplanations(objectLink) ? 'включены' : 'выключены'}</b>\nПроверка по фото: <b>${getAiPhotoCheckEnabled(objectLink) ? 'включена' : 'выключена'}</b>\nУведомление о договорной цене: <b>${getAiContractPriceSoundEnabled(objectLink) ? 'включено' : 'выключено'}</b>` : '';
+        text = `<b>AI-фильтр объявлений (Gemini)</b>\n\nСтатус: <b>${status}</b>\nТокенов: <b>${keys.length}/${MAX_GEMINI_API_KEYS}</b>\nПромпт: <b>${promptStatus}</b>${settings}\n\n${setup}`;
     }
+    const keyboard = getAiKeyboard(objectLink, chatId);
+    const options = { chat_id: chatId, parse_mode: 'HTML', ...keyboard };
+    if (messageId) return bot.editMessageText(text, { ...options, message_id: messageId }).catch(() => bot.sendMessage(chatId, text, options));
+    return bot.sendMessage(chatId, text, options);
+};
 
-    const keyboard = getAiKeyboard(objectLink);
+const showTransientAiSuccess = async (chatId, objectLink, successText, renderPanel = sendAiPanel, preferredMessageId = null, forceNewMessage = false) => {
+    let messageId = forceNewMessage
+        ? null
+        : (preferredMessageId || objectLink.aiInputMessageId || (uiController && uiController.currentMessageId(chatId)));
     if (messageId) {
-        bot.editMessageText(text, { chat_id: chatId, message_id: messageId, parse_mode: 'HTML', ...keyboard }).catch(() => {
-            bot.sendMessage(chatId, text, { parse_mode: 'HTML', ...keyboard });
-        });
-    } else {
-        bot.sendMessage(chatId, text, { parse_mode: 'HTML', ...keyboard });
+        try {
+            await bot.editMessageText(successText, { chat_id: chatId, message_id: messageId, parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } });
+        } catch (_) {
+            messageId = null;
+        }
     }
+    if (!messageId) {
+        const sent = await bot.sendMessage(chatId, successText, { parse_mode: 'HTML' });
+        messageId = sent.message_id;
+    }
+    await delay(getRuntimeNumber('successNoticeDurationMs'));
+    const rendered = await renderPanel(chatId, objectLink, messageId);
+    const finalMessageId = rendered && rendered.message_id ? rendered.message_id : messageId;
+    if (objectLink) delete objectLink.aiInputMessageId;
+    if (uiController && typeof uiController.updateMessageId === 'function') uiController.updateMessageId(chatId, finalMessageId);
+    return finalMessageId;
 };
 
 const sendAiWeeklyReport = async chatId => {
@@ -886,7 +993,7 @@ const sendAiWeeklyReport = async chatId => {
         const summary = report.summary;
         await bot.sendMessage(
             chatId,
-            `📊 <b>Отчёт о работе AI за последнюю неделю</b>\n\nОбработано: <b>${summary.total}</b>\n✅ Принято: <b>${summary.accepted}</b>\n↘ Отклонено: <b>${summary.rejected}</b>\n🔴 Ошибки: <b>${summary.errors}</b>\n🔵 Уведомления: <b>${summary.notices}</b>\n\nНажмите кнопку ниже, чтобы открыть интерактивный HTML-отчёт в браузере. Файл скачивать не нужно. Ссылка действует 24 часа.`,
+            `📊 <b>Отчёт о работе AI за последнюю неделю</b>\n\nОбработано: <b>${summary.total}</b>\n✅ Принято: <b>${summary.accepted}</b>\n↘ Отклонено: <b>${summary.rejected}</b>\n🔴 Ошибки: <b>${summary.errors}</b>\n🔵 Уведомления: <b>${summary.notices}</b>\n\nНажмите кнопку ниже, чтобы открыть интерактивный HTML-отчёт в браузере. Файл скачивать не нужно. Ссылка действует ${getRuntimeNumber('weeklyReportTokenTtlHours')} ч.`,
             {
                 parse_mode: 'HTML',
                 reply_markup: {
@@ -901,15 +1008,204 @@ const sendAiWeeklyReport = async chatId => {
     }
 };
 
-const MAX_AI_REASON_WORDS = 15;
+const DATA_DIRECTORY_ABSOLUTE = path.resolve(process.env.DATA_DIRECTORY || DIRECTORY_PATH);
+
+const applyAdminPermissionsToUsers = async () => {
+    if (!adminServer) return;
+    const writes = [];
+    for (const item of classesExemplars) {
+        const chatId = Object.keys(item)[0];
+        const user = item[chatId];
+        const permissions = adminServer.getPermissions(chatId);
+        let changed = false;
+        if (user.adminBlocked !== Boolean(permissions.blocked)) {
+            user.adminBlocked = Boolean(permissions.blocked);
+            changed = true;
+        }
+        if (permissions.blocked && user.statusText !== user.statusesTxtObj.monitoringOff) {
+            user.statusText = user.statusesTxtObj.monitoringOff;
+            user.timeOfExecution = '-';
+            user.arrForAlarms = [];
+            changed = true;
+        }
+        if (!permissions.aiAllowed && user.aiFilterEnabled) {
+            user.aiFilterEnabled = false;
+            changed = true;
+        }
+        if ((!permissions.auditAllowed || permissions.blocked) && secondBotAudit.setSubscriberEnabled) {
+            secondBotAudit.setSubscriberEnabled(chatId, false);
+        }
+        if (changed) writes.push(writeUpdatesToFile(user, chatId));
+    }
+    await Promise.all(writes);
+};
+
+const clearUserData = async chatId => {
+    const id = String(chatId);
+    const user = findUserById(id);
+    if (user) {
+        user.statusText = user.statusesTxtObj.monitoringOff;
+        user.timeOfExecution = '-';
+        user.arrForAlarms = [];
+        await writeUpdatesToFile(user, id).catch(() => {});
+    }
+    await fs.promises.rm(path.join(DATA_DIRECTORY_ABSOLUTE, `${id}.json`), { force: true });
+    await fs.promises.rm(path.join(DATA_DIRECTORY_ABSOLUTE, 'ai-details', `${id}.jsonl`), { force: true });
+    const index = classesExemplars.findIndex(item => Object.prototype.hasOwnProperty.call(item, id));
+    if (index >= 0) classesExemplars.splice(index, 1);
+    const chatIndex = chatIDS.findIndex(value => String(value) === id);
+    if (chatIndex >= 0) chatIDS.splice(chatIndex, 1);
+    if (secondBotAudit.removeSubscriber) secondBotAudit.removeSubscriber(id);
+    else if (secondBotAudit.setSubscriberEnabled) secondBotAudit.setSubscriberEnabled(id, false);
+    if (adminServer && typeof adminServer.clearConversation === 'function') {
+        await adminServer.clearConversation(id).catch(error => console.error('[admin] Cannot clear user conversation:', error.message));
+    }
+    details.initialize({
+        directoryPath: DIRECTORY_PATH,
+        reportDirectory: process.env.AI_REPORT_DIR || undefined,
+        baseUrl: getPublicBaseUrl(),
+        timezone: process.env.AI_REPORT_TIMEZONE || 'Europe/Minsk'
+    });
+};
+
+adminServer = createAdminServer({
+    dataDirectory: DATA_DIRECTORY_ABSOLUTE,
+    bot,
+    getUser: id => findUserById(id),
+    getUsers: () => classesExemplars.map(item => {
+        const id = Object.keys(item)[0];
+        return { id, user: item[id] };
+    }),
+    saveUser: (user, id) => writeUpdatesToFile(user, id),
+    clearUserData,
+    isTelegramAdmin: chatId => adminIDS.has(Number(chatId)) || Number(chatId) === Number(OWNER_ID),
+    beforeBackup: enterMaintenanceMode,
+    afterBackup: leaveMaintenanceMode,
+    beforeRestore: enterMaintenanceMode,
+    afterRestore: leaveMaintenanceMode,
+    onPermissionChange: async (chatId, permissions) => {
+        const user = findUserById(chatId);
+        if (user) {
+            user.adminBlocked = Boolean(permissions.blocked);
+            if (!permissions.aiAllowed) user.aiFilterEnabled = false;
+            if (permissions.blocked) {
+                user.statusText = user.statusesTxtObj.monitoringOff;
+                user.timeOfExecution = '-';
+                user.arrForAlarms = [];
+            }
+            if ((!permissions.auditAllowed || permissions.blocked) && secondBotAudit.setSubscriberEnabled) {
+                secondBotAudit.setSubscriberEnabled(chatId, false);
+            }
+            await writeUpdatesToFile(user, chatId);
+        }
+    },
+    onConstantsChange: async values => {
+        MAX_GEMINI_API_KEYS = values.maxGeminiApiKeys;
+        if (typeof secondBotAudit.setRuntimeConstants === 'function') secondBotAudit.setRuntimeConstants(() => adminServer.getRuntimeConstants());
+        details.refreshRuntimeSettings();
+        systemMetrics.refreshRuntimeSettings();
+    },
+    onRestore: async result => {
+        await Promise.all([...userWriteQueues.values()].map(task => task.catch(() => {})));
+        readDataFromFiles({ reset: true });
+        await adminServer.reload();
+        await applyAdminPermissionsToUsers();
+        const constants = adminServer.getRuntimeConstants();
+        MAX_GEMINI_API_KEYS = constants.maxGeminiApiKeys;
+            if (typeof secondBotAudit.setRuntimeConstants === 'function') secondBotAudit.setRuntimeConstants(() => adminServer.getRuntimeConstants());
+        if (typeof secondBotAudit.reloadSubscribers === 'function') secondBotAudit.reloadSubscribers();
+        details.initialize({
+            directoryPath: DIRECTORY_PATH,
+            reportDirectory: process.env.AI_REPORT_DIR || undefined,
+            baseUrl: getPublicBaseUrl(),
+            timezone: process.env.AI_REPORT_TIMEZONE || 'Europe/Minsk'
+        });
+        console.log(`[backup] Restore complete: ${result.scope}, ${result.restoredFiles} files`);
+    }
+});
+
+adminServer.ready.then(async () => {
+    const constants = adminServer.getRuntimeConstants();
+    MAX_GEMINI_API_KEYS = constants.maxGeminiApiKeys;
+    if (typeof secondBotAudit.setRuntimeConstants === 'function') secondBotAudit.setRuntimeConstants(() => adminServer.getRuntimeConstants());
+    details.refreshRuntimeSettings();
+    systemMetrics.refreshRuntimeSettings();
+    await applyAdminPermissionsToUsers();
+}).catch(error => console.error('[admin] Initialisation failed:', error.message));
+
+uiController = createUiController({
+    bot,
+    getUser: id => findUserById(id),
+    saveUser: (user, id) => writeUpdatesToFile(user, id),
+    isAdmin: id => adminIDS.has(Number(id)) || Number(id) === Number(OWNER_ID),
+    isOwner: id => Number(id) === Number(OWNER_ID),
+    adminUrl: getAdminPanelUrl(),
+    appVersion: require('./package.json').version,
+    contactInfo: process.env.CONTACT_INFO || 'Контактные данные администратора не настроены.',
+    getMaxFilters: () => getRuntimeConstant('maxFiltersPerUser'),
+    getSuccessNoticeDuration: () => getRuntimeNumber('successNoticeDurationMs'),
+    showAiPanel: sendAiPanel,
+    getAuditStatus: async chatId => {
+        const allowed = adminServer.getPermissions(chatId).auditAllowed;
+        const status = secondBotAudit.getSubscriberStatus ? secondBotAudit.getSubscriberStatus(chatId) : { everStarted: false, enabled: false };
+        return { ...status, enabled: allowed && Boolean(status.enabled), allowed };
+    },
+    setAuditEnabled: async (chatId, enabled) => {
+        if (!adminServer.getPermissions(chatId).auditAllowed) throw new Error('Доступ к боту-аудиту ограничен администратором.');
+        return secondBotAudit.setSubscriberEnabled ? secondBotAudit.setSubscriberEnabled(chatId, enabled) : false;
+    },
+    getAuditBotLink: () => secondBotAudit.getBotLink(),
+    exportBackup: async (chatId, scope) => {
+        const backup = await createBackup({ dataDirectory: DATA_DIRECTORY_ABSOLUTE, scope: 'user', userId: chatId });
+        await bot.sendDocument(chatId, new InputFile(backup.buffer, backup.filename), { caption: 'Резервная копия вашей конфигурации KUFAR NOTIFY. Храните файл в безопасном месте: он содержит ваш Gemini API-токен.' });
+    },
+    importBackup: async (chatId, message) => {
+        try {
+            const document = message.document;
+            if (!document || !String(document.file_name || '').toLowerCase().endsWith('.zip')) throw new Error('Поддерживается только ZIP-файл резервной копии.');
+            if (Number(document.file_size || 0) > getRuntimeNumber('telegramFileMaxSizeMb') * FILE_SIZE_UNITS.BYTES_PER_MEGABYTE) throw new Error(`Размер файла превышает ${getRuntimeNumber('telegramFileMaxSizeMb')} МБ.`);
+            const fileUrl = await bot.getFileLink(document.file_id);
+            const response = await fetch(String(fileUrl), { signal: AbortSignal.timeout(getRuntimeNumber('telegramFileDownloadTimeoutMs')) });
+            if (!response.ok) throw new Error(`Не удалось скачать файл из Telegram (HTTP ${response.status}).`);
+            const buffer = Buffer.from(await response.arrayBuffer());
+            if (buffer.length > getRuntimeNumber('adminMaxBackupBodyMb') * FILE_SIZE_UNITS.BYTES_PER_MEGABYTE) throw new Error(`Размер файла превышает ${getRuntimeNumber('adminMaxBackupBodyMb')} МБ.`);
+            const inspected = await inspectBackup(buffer);
+            if (inspected.manifest.scope !== 'user') throw new Error('В меню пользователя можно восстановить только личную конфигурацию. Полные резервные копии восстанавливаются через админ-панель.');
+            if (String(inspected.manifest.userId) !== String(chatId)) throw new Error('Эта резервная копия принадлежит другому Telegram-пользователю.');
+            pendingTelegramImports.set(String(chatId), buffer);
+            return { ok: true, scope: inspected.manifest.scope, files: inspected.manifest.files.length, createdAt: inspected.manifest.createdAt };
+        } catch (error) {
+            return { ok: false, error: error.message };
+        }
+    },
+    confirmImportBackup: async chatId => {
+        const buffer = pendingTelegramImports.get(String(chatId));
+        if (!buffer) {
+            await bot.sendMessage(chatId, 'Архив не найден. Запустите импорт заново.');
+            return;
+        }
+        pendingTelegramImports.delete(String(chatId));
+        await Promise.all([...userWriteQueues.values()].map(task => task.catch(() => {})));
+        const result = await restoreBackup({ dataDirectory: DATA_DIRECTORY_ABSOLUTE, buffer, createSafetyBackup: true, expectedUserId: chatId });
+        readDataFromFiles({ reset: true });
+        const user = findUserById(chatId);
+        await bot.sendMessage(chatId, `✅ Восстановление завершено. Файлов: ${result.restoredFiles}.`);
+        await delay(getRuntimeNumber('successNoticeDurationMs'));
+        if (user) await uiController.startMain(chatId, user);
+    },
+    canViewAiReport: chatId => adminServer.canViewReport(chatId),
+    getMaxFilters: () => Number(getRuntimeConstant('maxFiltersPerUser'))
+});
+
+const getMaxAiReasonWords = () => getRuntimeNumber('maxAiReasonWords');
 
 const limitAiReasonWords = value => {
     const words = String(value || '').trim().replace(/\s+/g, ' ').split(' ').filter(Boolean);
-    return words.slice(0, MAX_AI_REASON_WORDS).join(' ');
+    return words.slice(0, getMaxAiReasonWords()).join(' ');
 };
 
 const buildGeminiSystemPrompt = (prompt, mode = 'standard') => {
-    const standardSystemPrompt = `${prompt}\n\nОБЯЗАТЕЛЬНЫЕ ТЕХНИЧЕСКИЕ ПРАВИЛА ОТВЕТА:\n1. Оцени каждое объявление отдельно и реши, соответствует ли оно интересам пользователя и заданному промпту.\n2. Используй только ID из входного списка. Не придумывай, не изменяй и не переставляй ID между объявлениями.\n3. Верни строго валидный JSON без Markdown, пояснений и текста вокруг. Формат: {"decisions":[{"id":"ID_1","keep":true,"reason":"Краткая причина решения"}]}.\n4. Верни ровно одно решение для каждого входного объявления. Не пропускай объявления.\n5. Поле keep должно быть true, если объявление подходит и его следует оставить, или false, если оно не подходит.\n6. В поле reason напиши короткое объяснение решения на русском языке, желательно одним предложением и не более ${MAX_AI_REASON_WORDS} слов.\n7. Если keep=true, объясни, какие признаки объявления соответствуют запросу пользователя. Если keep=false, объясни конкретную причину несоответствия.\n8. Используй двухэтапный анализ информации об объявлении. СНАЧАЛА анализируй основную информацию: название (title), описание (description), цену, категорию и локацию. Если этих данных достаточно, чтобы уверенно оценить соответствие объявления запросу пользователя, принимай решение на их основании. Не используй дополнительные характеристики attributes без необходимости и не ищи в них дополнительные причины для отклонения подходящего объявления. ТОЛЬКО ЕСЛИ основной информации недостаточно, она неоднозначна или не позволяет уверенно определить важные характеристики товара, обратись к полю attributes. Используй его исключительно для уточнения конкретных недостающих сведений: типа товара, объёма памяти, форм-фактора, состояния и других характеристик. Дополнительные атрибуты являются вспомогательным источником, а не заменой основной информации. Не позволяй им без необходимости менять решение, уже обоснованное достаточными основными данными. Если основная информация прямо противоречит атрибутам, не игнорируй это противоречие и не делай необоснованных выводов. Если и после проверки атрибутов данных недостаточно, прямо укажи это в причине решения. Не выдумывай отсутствующие факты.9. Не добавляй длинные рассуждения. Нужна только краткая причина, понятная пользователю и полезная для корректировки промпта.\n10. Если данных недостаточно, прямо укажи это в причине вместо догадок.\n11. Если входной список пуст, верни {"decisions":[]}.\n12. ID всегда должны быть строками, поле keep — логическим значением, поле reason — строкой.`;
+    const standardSystemPrompt = `${prompt}\n\nОБЯЗАТЕЛЬНЫЕ ТЕХНИЧЕСКИЕ ПРАВИЛА ОТВЕТА:\n1. Оцени каждое объявление отдельно и реши, соответствует ли оно интересам пользователя и заданному промпту.\n2. Используй только ID из входного списка. Не придумывай, не изменяй и не переставляй ID между объявлениями.\n3. Верни строго валидный JSON без Markdown, пояснений и текста вокруг. Формат: {"decisions":[{"id":"ID_1","keep":true,"reason":"Краткая причина решения"}]}.\n4. Верни ровно одно решение для каждого входного объявления. Не пропускай объявления.\n5. Поле keep должно быть true, если объявление подходит и его следует оставить, или false, если оно не подходит.\n6. В поле reason напиши короткое объяснение решения на русском языке, желательно одним предложением и не более ${getMaxAiReasonWords()} слов.\n7. Если keep=true, объясни, какие признаки объявления соответствуют запросу пользователя. Если keep=false, объясни конкретную причину несоответствия.\n8. Используй двухэтапный анализ информации об объявлении. СНАЧАЛА анализируй основную информацию: название (title), описание (description), цену, категорию и локацию. Если этих данных достаточно, чтобы уверенно оценить соответствие объявления запросу пользователя, принимай решение на их основании. Не используй дополнительные характеристики attributes без необходимости и не ищи в них дополнительные причины для отклонения подходящего объявления. ТОЛЬКО ЕСЛИ основной информации недостаточно, она неоднозначна или не позволяет уверенно определить важные характеристики товара, обратись к полю attributes. Используй его исключительно для уточнения конкретных недостающих сведений: типа товара, объёма памяти, форм-фактора, состояния и других характеристик. Дополнительные атрибуты являются вспомогательным источником, а не заменой основной информации. Не позволяй им без необходимости менять решение, уже обоснованное достаточными основными данными. Если основная информация прямо противоречит атрибутам, не игнорируй это противоречие и не делай необоснованных выводов. Если и после проверки атрибутов данных недостаточно, прямо укажи это в причине решения. Не выдумывай отсутствующие факты.9. Не добавляй длинные рассуждения. Нужна только краткая причина, понятная пользователю и полезная для корректировки промпта.\n10. Если данных недостаточно, прямо укажи это в причине вместо догадок.\n11. Если входной список пуст, верни {"decisions":[]}.\n12. ID всегда должны быть строками, поле keep — логическим значением, поле reason — строкой.`;
 
     if (mode === 'triage') {
         return `${prompt}\n\nРЕЖИМ ПЕРВОГО ЭТАПА — ОПРЕДЕЛЕНИЕ НЕОПРЕДЕЛЁННЫХ ОБЪЯВЛЕНИЙ:\n` +
@@ -919,7 +1215,7 @@ const buildGeminiSystemPrompt = (prompt, mode = 'standard') => {
             `Если по имеющимся фактам нельзя с достаточной уверенностью принять решение — например, не хватает существенной информации о самом товаре, его модели, состоянии, комплектности или важной характеристике — добавь ID в массив additionalResearch и НЕ добавляй это объявление в decisions. Недостаток данных или неоднозначность сами по себе не означают, что объявление плохое. Не выдумывай факты.\n` +
             `Если объявление явно не подходит по запросу или есть конкретный факт несоответствия, отклони его обычным решением keep=false; не отправляй такие объявления на дополнительное исследование без причины.\n` +
             `Каждый входной ID должен находиться ровно в одном месте: либо в decisions, либо в additionalResearch. Не дублируй ID. additionalResearch — массив строковых ID из входного списка, не объекты и не описания. Не выдумывай дополнительные ID.\n` +
-            `reason — короткое объяснение на русском, не более ${MAX_AI_REASON_WORDS} слов. Ответ только валидный JSON, без Markdown и любого текста вне JSON. Если вход пуст, верни {\"decisions\":[],\"additionalResearch\":[]}.`;
+            `reason — короткое объяснение на русском, не более ${getMaxAiReasonWords()} слов. Ответ только валидный JSON, без Markdown и любого текста вне JSON. Если вход пуст, верни {\"decisions\":[],\"additionalResearch\":[]}.`;
     }
 
     if (mode === 'finalResearch') {
@@ -934,17 +1230,15 @@ const buildGeminiSystemPrompt = (prompt, mode = 'standard') => {
     return standardSystemPrompt;
 };
 
-const GEMINI_REQUEST_TIMEOUT_MS = 30000;
-const GEMINI_PHOTO_REQUEST_TIMEOUT_MS = 60000;
-
-const MAX_AI_RESEARCH_ADS_PER_REQUEST = 1;
-const MAX_AI_PHOTOS_PER_AD = 8;
-const MAX_AI_SOURCE_IMAGE_BYTES = 8 * 1024 * 1024;
-const MAX_AI_SOURCE_BYTES_PER_AD = 32 * 1024 * 1024;
-// Inline image data is base64-expanded by about 33%; keep a margin under Gemini's 20 MB request limit.
-const MAX_AI_INLINE_IMAGE_BYTES_PER_REQUEST = 11 * 1024 * 1024;
-const MAX_AI_IMAGE_DIMENSION = 2048;
-const AI_IMAGE_DOWNLOAD_TIMEOUT_MS = 10000;
+const getGeminiRequestTimeoutMs = () => getRuntimeNumber('geminiRequestTimeoutMs');
+const getGeminiPhotoRequestTimeoutMs = () => getRuntimeNumber('geminiPhotoRequestTimeoutMs');
+const getMaxAiResearchAdsPerRequest = () => getRuntimeNumber('maxAiResearchAdsPerRequest');
+const getMaxAiSourceImageBytes = () => runtimeMb('maxAiSourceImageMb');
+const getMaxAiSourceBytesPerAd = () => runtimeMb('maxAiSourceBytesPerAdMb');
+// Inline image data is base64-expanded by about 33%; keep a safety margin under the provider request cap.
+const getMaxAiInlineImageBytesPerRequest = () => runtimeMb('maxAiInlineImageBytesPerRequestMb');
+const getMaxAiImageDimension = () => getRuntimeNumber('maxAiImageDimension');
+const getAiImageDownloadTimeoutMs = () => getRuntimeNumber('aiImageDownloadTimeoutMs');
 
 let sharpForAiPhotos;
 const getSharpForAiPhotos = () => {
@@ -980,7 +1274,7 @@ const isAllowedAiPhotoUrl = value => {
     }
 };
 
-const selectEvenlySpacedAiPhotos = (urls, limit = MAX_AI_PHOTOS_PER_AD) => {
+const selectEvenlySpacedAiPhotos = (urls, limit = getRuntimeNumber('maxAiPhotoCount')) => {
     if (urls.length <= limit) return urls;
     if (limit <= 1) return [urls[0]];
 
@@ -1014,7 +1308,7 @@ const downloadAiPhotoBuffer = async photoUrl => {
 
     for (let redirectCount = 0; redirectCount <= 3; redirectCount++) {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), AI_IMAGE_DOWNLOAD_TIMEOUT_MS);
+        const timeout = setTimeout(() => controller.abort(), getAiImageDownloadTimeoutMs());
 
         try {
             const response = await fetch(currentUrl, {
@@ -1024,10 +1318,10 @@ const downloadAiPhotoBuffer = async photoUrl => {
                 signal: controller.signal
             });
 
-            if ([301, 302, 303, 307, 308].includes(response.status)) {
+            if ([HTTP_STATUS.MOVED_PERMANENTLY, HTTP_STATUS.FOUND, HTTP_STATUS.SEE_OTHER, HTTP_STATUS.TEMPORARY_REDIRECT, HTTP_STATUS.PERMANENT_REDIRECT].includes(response.status)) {
                 const location = response.headers.get('location');
                 if (response.body) await response.body.cancel().catch(() => {});
-                if (!location || redirectCount === 3) throw new Error('слишком много перенаправлений при загрузке фото');
+                if (!location || redirectCount >= getRuntimeNumber('aiPhotoMaxRedirects')) throw new Error('слишком много перенаправлений при загрузке фото');
                 const nextUrl = isAllowedAiPhotoUrl(new URL(location, currentUrl).href);
                 if (!nextUrl) throw new Error('перенаправление фото ведёт за пределы разрешённого домена Kufar');
                 currentUrl = nextUrl;
@@ -1042,14 +1336,14 @@ const downloadAiPhotoBuffer = async photoUrl => {
             }
 
             const contentLength = Number(response.headers.get('content-length') || 0);
-            if (contentLength > MAX_AI_SOURCE_IMAGE_BYTES) {
+            if (contentLength > getMaxAiSourceImageBytes()) {
                 if (response.body) await response.body.cancel().catch(() => {});
-                throw new Error(`исходное фото больше ${Math.round(MAX_AI_SOURCE_IMAGE_BYTES / 1024 / 1024)} МБ`);
+                throw new Error(`исходное фото больше ${Math.round(getMaxAiSourceImageBytes() / FILE_SIZE_UNITS.BYTES_PER_MEGABYTE)} МБ`);
             }
 
             if (!response.body || typeof response.body.getReader !== 'function') {
                 const buffer = Buffer.from(await response.arrayBuffer());
-                if (buffer.length > MAX_AI_SOURCE_IMAGE_BYTES) throw new Error('исходное фото превышает лимит размера');
+                if (buffer.length > getMaxAiSourceImageBytes()) throw new Error('исходное фото превышает лимит размера');
                 if (!buffer.length) throw new Error('получено пустое изображение');
                 return buffer;
             }
@@ -1063,7 +1357,7 @@ const downloadAiPhotoBuffer = async photoUrl => {
                     const { done, value } = await reader.read();
                     if (done) break;
                     totalBytes += value.byteLength;
-                    if (totalBytes > MAX_AI_SOURCE_IMAGE_BYTES) {
+                    if (totalBytes > getMaxAiSourceImageBytes()) {
                         await reader.cancel().catch(() => {});
                         throw new Error('исходное фото превышает лимит размера');
                     }
@@ -1077,7 +1371,7 @@ const downloadAiPhotoBuffer = async photoUrl => {
             return Buffer.concat(chunks, totalBytes);
         } catch (error) {
             if (error && error.name === 'AbortError') {
-                throw new Error(`тайм-аут загрузки фото (${AI_IMAGE_DOWNLOAD_TIMEOUT_MS / 1000} сек.)`);
+                throw new Error(`тайм-аут загрузки фото (${getAiImageDownloadTimeoutMs() / TIME_UNITS.MILLISECONDS_PER_SECOND} сек.)`);
             }
             throw error;
         } finally {
@@ -1088,9 +1382,9 @@ const downloadAiPhotoBuffer = async photoUrl => {
     throw new Error('не удалось загрузить фото');
 };
 
-const processAiPhotoBuffer = async (sourceBuffer, maxDimension = MAX_AI_IMAGE_DIMENSION, forceReencode = false) => {
+const processAiPhotoBuffer = async (sourceBuffer, maxDimension = getMaxAiImageDimension(), forceReencode = false) => {
     const sharp = getSharpForAiPhotos();
-    const pipeline = sharp(sourceBuffer, { failOn: 'none', limitInputPixels: 60000000 });
+    const pipeline = sharp(sourceBuffer, { failOn: 'none', limitInputPixels: getRuntimeNumber('maxSharpInputPixels') });
     const metadata = await pipeline.metadata();
 
     if (!metadata.width || !metadata.height || !metadata.format) {
@@ -1117,7 +1411,7 @@ const processAiPhotoBuffer = async (sourceBuffer, maxDimension = MAX_AI_IMAGE_DI
         };
     }
 
-    const result = await sharp(sourceBuffer, { failOn: 'none', limitInputPixels: 60000000 })
+    const result = await sharp(sourceBuffer, { failOn: 'none', limitInputPixels: getRuntimeNumber('maxSharpInputPixels') })
         .rotate()
         .resize({
             width: maxDimension,
@@ -1125,7 +1419,7 @@ const processAiPhotoBuffer = async (sourceBuffer, maxDimension = MAX_AI_IMAGE_DI
             fit: 'inside',
             withoutEnlargement: true
         })
-        .jpeg({ quality: 92, chromaSubsampling: '4:2:0' })
+        .jpeg({ quality: getRuntimeNumber('aiPhotoJpegQuality'), chromaSubsampling: '4:2:0' })
         .toBuffer({ resolveWithObject: true });
 
     return {
@@ -1151,14 +1445,14 @@ const prepareAiPhotosForAd = async (ad, adId) => {
     let totalSourceBytes = 0;
 
     for (const photoUrl of photoUrls) {
-        if (totalSourceBytes >= MAX_AI_SOURCE_BYTES_PER_AD) {
+        if (totalSourceBytes >= getMaxAiSourceBytesPerAd()) {
             console.warn(`AI фото ${adId}: достигнут лимит общего объёма исходных фото; оставшиеся фото пропущены.`);
             break;
         }
 
         try {
             const buffer = await downloadAiPhotoBuffer(photoUrl);
-            if (totalSourceBytes + buffer.length > MAX_AI_SOURCE_BYTES_PER_AD) {
+            if (totalSourceBytes + buffer.length > getMaxAiSourceBytesPerAd()) {
                 console.warn(`AI фото ${adId}: одно из фото пропущено из-за лимита общего объёма исходных фото.`);
                 continue;
             }
@@ -1173,9 +1467,14 @@ const prepareAiPhotosForAd = async (ad, adId) => {
         return { photos: [], requestedCount: photoUrls.length };
     }
 
-    // Сначала сохраняем максимум деталей: 2560 px и JPEG quality 100.
-    // Если общий inline-пакет слишком велик, уменьшаем разрешение, но не quality.
-   const maxDimensions = [2048, 1792, 1536, 1280, 1024];
+    // Уровни уменьшения формируются относительно настраиваемого максимального размера.
+    // Параметр качества JPEG также изменяется через админ-панель.
+    const maxDimension = getMaxAiImageDimension();
+    const resizeLevels = getRuntimeNumber('aiPhotoResizeLevels');
+    const maxDimensions = Array.from({ length: resizeLevels }, (_, index) => Math.max(
+        getRuntimeNumber('aiPhotoResizeMinimumDimensionPx'),
+        Math.round(maxDimension * (1 - index * getRuntimeNumber('aiPhotoResizeStepFactor')))
+    )).filter((value, index, list) => index === 0 || value < list[index - 1]);
     let processedPhotos = [];
 
     for (let i = 0; i < maxDimensions.length; i++) {
@@ -1193,23 +1492,23 @@ const prepareAiPhotosForAd = async (ad, adId) => {
         }
 
         const totalBytes = processedPhotos.reduce((sum, photo) => sum + photo.buffer.length, 0);
-        if (totalBytes <= MAX_AI_INLINE_IMAGE_BYTES_PER_REQUEST || i === maxDimensions.length - 1) break;
+        if (totalBytes <= getMaxAiInlineImageBytesPerRequest() || i === maxDimensions.length - 1) break;
     }
 
     let totalBytes = processedPhotos.reduce((sum, photo) => sum + photo.buffer.length, 0);
-    while (totalBytes > MAX_AI_INLINE_IMAGE_BYTES_PER_REQUEST && processedPhotos.length > 1) {
+    while (totalBytes > getMaxAiInlineImageBytesPerRequest() && processedPhotos.length > 1) {
         // Крайний случай: оставляем фото равномерно по галерее, сохраняя разные ракурсы.
         const reduced = selectEvenlySpacedAiPhotos(processedPhotos, Math.max(1, processedPhotos.length - 1));
         processedPhotos = reduced;
         totalBytes = processedPhotos.reduce((sum, photo) => sum + photo.buffer.length, 0);
     }
 
-    if (totalBytes > MAX_AI_INLINE_IMAGE_BYTES_PER_REQUEST) {
+    if (totalBytes > getMaxAiInlineImageBytesPerRequest()) {
         console.warn(`AI фото ${adId}: даже одно изображение слишком велико для безопасного inline-запроса; изображение пропущено.`);
         return { photos: [], requestedCount: photoUrls.length };
     }
 
-    console.log(`AI фото ${adId}: подготовлено ${processedPhotos.length}/${photoUrls.length}, общий размер ${(totalBytes / 1024 / 1024).toFixed(2)} МБ, quality=100`);
+    console.log(`AI фото ${adId}: подготовлено ${processedPhotos.length}/${photoUrls.length}, общий размер ${(totalBytes / FILE_SIZE_UNITS.BYTES_PER_MEGABYTE).toFixed(2)} МБ, quality=100`);
     return { photos: processedPhotos, requestedCount: photoUrls.length };
 };
 
@@ -1364,8 +1663,8 @@ const callGemini = async (apiKey, prompt, ads, model = GEMINI_MODELS[0], options
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
     const controller = new AbortController();
     const timeoutMs = options.hasInlineImages
-        ? GEMINI_PHOTO_REQUEST_TIMEOUT_MS
-        : GEMINI_REQUEST_TIMEOUT_MS;
+        ? getGeminiPhotoRequestTimeoutMs()
+        : getGeminiRequestTimeoutMs();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
     const systemPrompt = buildGeminiSystemPrompt(prompt, options.mode);
@@ -1458,7 +1757,7 @@ const callGemini = async (apiKey, prompt, ads, model = GEMINI_MODELS[0], options
         });
     } catch (error) {
         if (error.name === 'AbortError') {
-            const timeoutError = new Error(`Тайм-аут Gemini: модель ${model} не ответила за ${Math.round(timeoutMs / 1000)} секунд`);
+            const timeoutError = new Error(`Тайм-аут Gemini: модель ${model} не ответила за ${Math.round(timeoutMs / TIME_UNITS.MILLISECONDS_PER_SECOND)} секунд`);
             timeoutError.isTimeout = true;
             timeoutError.timeoutMs = timeoutMs;
             timeoutError.model = model;
@@ -1476,7 +1775,7 @@ const isGeminiQuotaError = error => {
     const status = Number(error.status);
     const errorText = `${error.geminiCode || ''} ${error.message || error}`;
 
-    return status === 429 || /RESOURCE_EXHAUSTED|quota[_\s-]?exceeded|rate[_\s-]?limit|too many requests/i.test(errorText);
+    return status === HTTP_STATUS.TOO_MANY_REQUESTS || /RESOURCE_EXHAUSTED|quota[_\s-]?exceeded|rate[_\s-]?limit|too many requests/i.test(errorText);
 };
 
 // Ошибки квоты обрабатываются отдельно (сменой токена). Временная недоступность,
@@ -1490,14 +1789,14 @@ const isGeminiModelRetryError = error => {
     const errorText = `${error && error.geminiCode || ''} ${error && error.message || error || ''} ${error && error.cause && error.cause.message || ''}`;
     const networkCode = String(error && (error.code || (error.cause && error.cause.code)) || '');
 
-    return [408, 500, 502, 503, 504].includes(status) ||
+    return [HTTP_STATUS.REQUEST_TIMEOUT, HTTP_STATUS.INTERNAL_SERVER_ERROR, HTTP_STATUS.BAD_GATEWAY, HTTP_STATUS.SERVICE_UNAVAILABLE, HTTP_STATUS.GATEWAY_TIMEOUT].includes(status) ||
         /\b(UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|overload(?:ed|ing)?|temporarily unavailable|internal error|backend error|server error|service unavailable)\b/i.test(errorText) ||
         /^(ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT)$/.test(networkCode);
 };
 
 const getGeminiModelErrorText = error => {
-    if (error && error.isTimeout) return `тайм-аут ${Math.round((error.timeoutMs || GEMINI_REQUEST_TIMEOUT_MS) / 1000)} секунд`;
-    if ([500, 502, 503, 504].includes(Number(error && error.status))) {
+    if (error && error.isTimeout) return `тайм-аут ${Math.round((error.timeoutMs || getGeminiRequestTimeoutMs()) / TIME_UNITS.MILLISECONDS_PER_SECOND)} секунд`;
+    if ([HTTP_STATUS.INTERNAL_SERVER_ERROR, HTTP_STATUS.BAD_GATEWAY, HTTP_STATUS.SERVICE_UNAVAILABLE, HTTP_STATUS.GATEWAY_TIMEOUT].includes(Number(error && error.status))) {
         return `HTTP ${Number(error.status)} — внутренняя ошибка или временная перегрузка Gemini`;
     }
     return String(error && (error.message || error) || error).replace(/\s+/g, ' ');
@@ -1537,7 +1836,7 @@ const callGeminiWithFallback = async ({
                 if (modelErrors.length || quotaErrors.length) {
                     const previousErrors = [
                         ...modelErrors.map(item => `${item.model}: ${getGeminiModelErrorText(item.error)}`),
-                        ...quotaErrors.slice(0, 10).map(item => `${item.model}, токен ${item.keyIndex + 1}: ${getGeminiModelErrorText(item.error)}`)
+                        ...quotaErrors.slice(0, getRuntimeNumber('maxAiFallbackErrorsInNotice')).map(item => `${item.model}, токен ${item.keyIndex + 1}: ${getGeminiModelErrorText(item.error)}`)
                     ].join('\n');
 
                     console.log(`${stageLabel}: восстановлена работа после повторных попыток; модель ${model}, токен ${keyIndex + 1}/${apiKeys.length}.`);
@@ -1590,7 +1889,7 @@ const callGeminiWithFallback = async ({
     const failure = new Error(
         `${stageLabel}: после перебора ${GEMINI_MODELS.length} моделей и ${apiKeys.length} токенов не удалось получить ответ. ` +
         `Последняя ошибка: ${getGeminiModelErrorText(lastError || new Error('неизвестная ошибка'))}. ` +
-        `Попытки: ${triedErrors.slice(0, 12).join(' | ')}`
+        `Попытки: ${triedErrors.slice(0, getRuntimeNumber('maxAiErrorAttemptsInException')).join(' | ')}`
     );
     if (lastError) {
         failure.status = lastError.status;
@@ -1620,7 +1919,8 @@ const testGeminiApiKey = async apiKey => {
                 apiKey,
                 'Это проверка доступности API. Верни пустой массив решений в обязательном JSON-формате.',
                 [],
-                model
+                model,
+                { timeoutMs: getRuntimeNumber('aiApiKeyTestTimeoutMs') }
             );
 
             return true;
@@ -1647,7 +1947,7 @@ const markAdsWithAiError = (ads, errorText, errorInfo = {}) => ads.map(ad => ({
 const filterAdsWithAi = async (objectLink, ads, chatId) => {
     const apiKeys = getAiApiKeys(objectLink);
 
-    if (!apiKeys.length || !objectLink.aiFilterEnabled || !ads.length) return ads;
+    if (!apiKeys.length || !objectLink.aiFilterEnabled || !ads.length || (adminServer && !adminServer.getPermissions(chatId).aiAllowed)) return ads;
 
     const usePhotoResearch = getAiPhotoCheckEnabled(objectLink);
     const aiAds = ads.map((ad, index) => ({
@@ -1712,7 +2012,7 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
                 if (modelErrors.length > 0 || quotaErrors.length > 0) {
                     const recoveredFrom = [
                         ...modelErrors.map(item => `${item.model}: ${getGeminiModelErrorText(item.error)}`),
-                        ...quotaErrors.slice(0, 10).map(item => `${item.model}, токен ${item.keyIndex + 1}: ${getGeminiModelErrorText(item.error)}`)
+                        ...quotaErrors.slice(0, getRuntimeNumber('maxAiFallbackErrorsInNotice')).map(item => `${item.model}, токен ${item.keyIndex + 1}: ${getGeminiModelErrorText(item.error)}`)
                     ].join('\n') || 'Gemini выполнил повторную попытку.';
 
                     details.recordNotice(chatId, {
@@ -1730,9 +2030,9 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
 
                 // Второй этап запускается только по ID из additionalResearch и максимум один раз для каждого объявления.
                 // Одно объявление на вызов позволяет передать до 8 фотографий, не превышая лимит размера inline-запроса.
-                for (let offset = 0; offset < researchIds.length; offset += MAX_AI_RESEARCH_ADS_PER_REQUEST) {
+                for (let offset = 0; offset < researchIds.length; offset += getMaxAiResearchAdsPerRequest()) {
                     const researchChunk = aiAds.filter(item =>
-                        researchIds.slice(offset, offset + MAX_AI_RESEARCH_ADS_PER_REQUEST).includes(item.id)
+                        researchIds.slice(offset, offset + getMaxAiResearchAdsPerRequest()).includes(item.id)
                     );
                     if (!researchChunk.length) continue;
 
@@ -1878,7 +2178,7 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
         details.recordNotice(chatId, {
             code: 'AI_AUTO_DISABLED',
             title: 'AI автоматически отключён из-за исчерпания квот',
-            message: `Проверены ${GEMINI_MODELS.length} моделей и ${apiKeys.length} токенов; все попытки вернули ошибку лимита. Новые объявления будут проходить без AI-оценки, пока фильтр не будет включён вручную через /ai.\n\n${quotaErrors.slice(0, 12).map(item => `${item.model}, токен ${item.keyIndex + 1}: ${getGeminiModelErrorText(item.error)}`).join('\n')}`,
+            message: `Проверены ${GEMINI_MODELS.length} моделей и ${apiKeys.length} токенов; все попытки вернули ошибку лимита. Новые объявления будут проходить без AI-оценки, пока фильтр не будет включён вручную через /ai.\n\n${quotaErrors.slice(0, getRuntimeNumber('maxAiErrorAttemptsInException')).map(item => `${item.model}, токен ${item.keyIndex + 1}: ${getGeminiModelErrorText(item.error)}`).join('\n')}`,
             metadata: { modelsTried: GEMINI_MODELS.length, keysTried: apiKeys.length }
         });
 
@@ -1887,7 +2187,7 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
 
     const triedModelsText = [
         ...modelErrors.map(item => `${item.model}: ${getGeminiModelErrorText(item.error)}`),
-        ...quotaErrors.slice(0, 10).map(item => `${item.model}, токен ${item.keyIndex + 1}: ${getGeminiModelErrorText(item.error)}`)
+        ...quotaErrors.slice(0, getRuntimeNumber('maxAiFallbackErrorsInNotice')).map(item => `${item.model}, токен ${item.keyIndex + 1}: ${getGeminiModelErrorText(item.error)}`)
     ].join('\n') || 'Не удалось получить ответ от доступных моделей Gemini.';
 
     const finalErrorText = `Не удалось получить решение ни от одной модели Gemini.\n${triedModelsText}\nОбъявления отправлены без AI-оценки.`;
@@ -1910,22 +2210,61 @@ bot.on('message', async (message) => {
     const messageText = message.text;
 
     if (messageText === "/start") {
-        if (chatIDS.indexOf(chatId) === -1) {
+        let user = findUserById(chatId);
+        if (!user) {
+            user = new personalOptions();
+            const defaults = adminServer ? adminServer.getRuntimeConstants() : {};
+            const permissions = adminServer ? adminServer.getPermissions(chatId) : { blocked: false, aiAllowed: true };
+            user.aiSendRejected = Boolean(defaults.aiSendRejectedByDefault);
+            user.aiShowExplanations = Boolean(defaults.aiShowExplanationsByDefault);
+            user.aiPhotoCheckEnabled = false;
+            user.aiContractPriceSoundEnabled = true;
+            user.adminBlocked = Boolean(permissions.blocked);
+            if (!permissions.aiAllowed) user.aiFilterEnabled = false;
             chatIDS.push(chatId);
-
-            let exemplar = { [chatId]: new personalOptions() };
-            classesExemplars.push(exemplar);
-
-            bot.sendMessage(chatId, "<b>Программа создана!</b>\n\n" + COMMANDS_STR + "\n/ai — настройки AI-фильтра объявлений", { parse_mode: 'HTML' });
-
-            writeUpdatesToFile(exemplar[chatId], chatId);
-        } else {
-            bot.sendMessage(chatId, "<b>Вы уже создали программу!</b>\n" + COMMANDS_STR, { parse_mode: 'HTML' });
+            classesExemplars.push({ [chatId]: user });
         }
+        user.profile = {
+            username: String(message.from && message.from.username || ''),
+            firstName: String(message.from && message.from.first_name || ''),
+            lastName: String(message.from && message.from.last_name || ''),
+            languageCode: String(message.from && message.from.language_code || '')
+        };
+        if (!user.createdAt) user.createdAt = new Date().toISOString();
+        await writeUpdatesToFile(user, chatId);
+        if (uiController) await uiController.startMain(chatId, user);
+        else await bot.sendMessage(chatId, '<b>KUFAR NOTIFY</b>\nИнтерфейс запускается. Попробуйте ещё раз через несколько секунд.', { parse_mode: 'HTML' });
+        return;
     }
 
-    if (messageText && messageText.startsWith("/admin")) {
-        if (!adminIDS.has(chatId)) return;
+    if (typeof messageText === 'string' && /^\/admin(?:@\w+)?(?:\s|$)/i.test(messageText)) {
+        if (!adminIDS.has(Number(chatId))) {
+            const requestText = messageText.replace(/^\/admin(?:@\w+)?/i, '').trim();
+            if (!requestText) {
+                await bot.sendMessage(chatId, 'Чтобы написать администратору, отправьте одним сообщением команду /admin и текст обращения.');
+                return;
+            }
+            let contactUser = findUserById(chatId);
+            if (!contactUser) {
+                contactUser = new personalOptions();
+                const defaults = adminServer ? adminServer.getRuntimeConstants() : {};
+                contactUser.aiSendRejected = Boolean(defaults.aiSendRejectedByDefault);
+                contactUser.aiShowExplanations = Boolean(defaults.aiShowExplanationsByDefault);
+                contactUser.profile = {
+                    username: String(message.from && message.from.username || ''),
+                    firstName: String(message.from && message.from.first_name || ''),
+                    lastName: String(message.from && message.from.last_name || ''),
+                    languageCode: String(message.from && message.from.language_code || '')
+                };
+                contactUser.createdAt = new Date().toISOString();
+                chatIDS.push(chatId);
+                classesExemplars.push({ [chatId]: contactUser });
+                await writeUpdatesToFile(contactUser, chatId);
+            }
+            await adminServer.recordIncomingMessage(chatId, message.from, requestText);
+            await bot.sendMessage(chatId, '✅ Обращение отправлено администратору. Ответ придёт в этот чат.');
+            return;
+        }
 
         const parts = messageText.trim().split(/\s+/);
         const subcommand = parts[1] || "";
@@ -1952,7 +2291,7 @@ bot.on('message', async (message) => {
             let chunk = '<b>Пользователи бота</b>\n';
 
             for (const line of lines) {
-                if ((chunk + line + '\n').length > 3500) {
+                if ((chunk + line + '\n').length > getRuntimeNumber('telegramTextChunkSize')) {
                     chunks.push(chunk);
                     chunk = '';
                 }
@@ -1987,7 +2326,7 @@ bot.on('message', async (message) => {
 
             if (!user.filters.length) output += 'У пользователя нет фильтров.';
 
-            bot.sendMessage(chatId, output.slice(0, 3900), { parse_mode: 'HTML' });
+            bot.sendMessage(chatId, output.slice(0, getRuntimeNumber('telegramTextChunkSize')), { parse_mode: 'HTML' });
 
             return;
         }
@@ -2041,117 +2380,180 @@ bot.on('message', async (message) => {
     const indexOfObject = classesExemplars.findIndex(obj => obj.hasOwnProperty(chatId));
     const objectLink = classesExemplars[indexOfObject][chatId];
 
-    if (objectLink.aiInputMode && messageText === '/cancel') {
+    if (uiController && await uiController.handleMessage(message)) return;
+
+    if (objectLink.aiInputMode && (messageText === '/c' || messageText === '/cancel')) {
         objectLink.aiInputMode = '';
-        objectLink.aiPromptBuffer = '';
-        bot.sendMessage(chatId, 'Действие отменено.');
-        return;
-    }
-
-
-    if (objectLink.aiInputMode === 'prompt' && messageText === '/saveprompt') {
-        const newPrompt = String(objectLink.aiPromptBuffer || '').trim();
-
-        if (!newPrompt) {
-            bot.sendMessage(chatId, 'Промпт пустой. Отправьте его текст или используйте /cancel.');
-            return;
-        }
-
-        objectLink.aiCustomPrompt = newPrompt === '.' ? '' : newPrompt;
-        objectLink.aiPromptBuffer = '';
-        objectLink.aiInputMode = '';
-
+        delete objectLink.aiInputMessageId;
+        delete objectLink.aiPendingTokenValue;
+        delete objectLink.aiPendingRenameIndex;
         writeUpdatesToFile(objectLink, chatId);
-
-        bot.sendMessage(chatId, objectLink.aiCustomPrompt
-            ? `Кастомный промпт сохранён. Символов: ${objectLink.aiCustomPrompt.length}.`
-            : 'Восстановлен промпт по умолчанию.');
-
-        sendAiPanel(chatId, objectLink);
+        sendAiPanel(chatId, objectLink, uiController && uiController.currentMessageId(chatId));
         return;
     }
 
-
-    if (objectLink.aiInputMode === 'prompt' && typeof messageText === 'string') {
-        if (messageText.startsWith('/')) {
-            bot.sendMessage(chatId, 'Отправьте следующую часть промпта или /saveprompt для сохранения. Для отмены — /cancel.');
+    if (objectLink.aiInputMode === 'prompt') {
+        let promptText = '';
+        const promptUploadedAsFile = Boolean(message.document);
+        if (typeof messageText === 'string') {
+            promptText = messageText.trim();
+        } else if (message.document) {
+            const filename = String(message.document.file_name || '').toLowerCase();
+            if (!filename.endsWith('.txt')) {
+                bot.sendMessage(chatId, 'Для промпта поддерживаются только текстовые файлы .txt.');
+                return;
+            }
+            if (Number(message.document.file_size || 0) > getRuntimeNumber('maxPromptFileKb') * FILE_SIZE_UNITS.BYTES_PER_KILOBYTE) {
+                bot.sendMessage(chatId, `TXT-файл слишком большой. Максимальный размер — ${getRuntimeNumber('maxPromptFileKb')} КБ.`);
+                return;
+            }
+            try {
+                const fileUrl = await bot.getFileLink(message.document.file_id);
+                const response = await fetch(String(fileUrl), { signal: AbortSignal.timeout(getRuntimeNumber('telegramFileDownloadTimeoutMs')) });
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                promptText = (await response.text()).replace(/^\uFEFF/, '').trim();
+            } catch (error) {
+                bot.sendMessage(chatId, `Не удалось прочитать TXT-файл: ${error.message}`);
+                return;
+            }
+        } else {
+            bot.sendMessage(chatId, 'Отправьте промпт одним текстовым сообщением или TXT-файлом. Для отмены — /c.');
             return;
         }
-
-        const currentPrompt = String(objectLink.aiPromptBuffer || '');
-
-        if (currentPrompt === '.') {
-            objectLink.aiPromptBuffer = messageText;
-        } else if (!currentPrompt && messageText.trim() === '.') {
-            objectLink.aiPromptBuffer = '.';
-        } else {
-            objectLink.aiPromptBuffer = currentPrompt + messageText;
+        if (promptText === '.') promptText = '';
+        if (promptText.length > getRuntimeNumber('maxPromptCharacters')) {
+            bot.sendMessage(chatId, `Промпт превышает лимит ${getRuntimeNumber('maxPromptCharacters').toLocaleString('ru-RU')} символов. Сократите текст или отправьте другой TXT-файл.`);
+            return;
         }
-
-        bot.sendMessage(chatId, `Часть принята. Накоплено символов: ${objectLink.aiPromptBuffer.length}.\nОтправьте следующую часть или /saveprompt для сохранения.`);
+        if (messageText && messageText.startsWith('/') && messageText !== '/saveprompt') {
+            bot.sendMessage(chatId, 'Это не текст промпта. Отправьте его одним сообщением или используйте /c для отмены.');
+            return;
+        }
+        objectLink.aiCustomPrompt = promptText;
+        objectLink.aiFilterEnabled = Boolean(objectLink.aiFilterEnabled && promptText && getAiApiKeys(objectLink).length);
+        objectLink.aiInputMode = '';
+        const promptSuccessMessageId = objectLink.aiInputMessageId;
+        delete objectLink.aiInputMessageId;
+        await writeUpdatesToFile(objectLink, chatId);
+        if (promptUploadedAsFile && promptSuccessMessageId) {
+            await bot.editMessageReplyMarkup({ chat_id: chatId, message_id: promptSuccessMessageId, inline_keyboard: [] }).catch(() => {});
+        }
+        await showTransientAiSuccess(
+            chatId,
+            objectLink,
+            promptText ? `✅ <b>Промпт успешно сохранён.</b> Символов: ${promptText.length}.` : '✅ <b>Промпт очищен.</b> AI-фильтр выключен до добавления нового промпта.',
+            sendAiPanel,
+            promptUploadedAsFile ? null : promptSuccessMessageId,
+            promptUploadedAsFile
+        );
         return;
     }
 
-    if (objectLink.aiInputMode && messageText && !messageText.startsWith('/')) {
+    if (objectLink.aiInputMode && ['apiKey', 'apiKeyName', 'tokenName'].includes(objectLink.aiInputMode)) {
         const inputMode = objectLink.aiInputMode;
-        objectLink.aiInputMode = '';
+        if (typeof messageText !== 'string') {
+            bot.sendMessage(chatId, 'Ожидается текстовое сообщение. Для отмены — /c.');
+            return;
+        }
+        const input = messageText.trim();
+        if (!input || input.startsWith('/')) {
+            bot.sendMessage(chatId, 'Введите корректное значение текстом. Для отмены — /c.');
+            return;
+        }
 
         if (inputMode === 'apiKey') {
-            const apiKey = messageText.trim();
+            const apiKey = input;
             const currentKeys = getAiApiKeys(objectLink);
-
-            if (!apiKey || apiKey.length < 10) {
-                bot.sendMessage(chatId, 'Похоже, это не API-ключ. Попробуйте снова через /ai.');
+            if (apiKey.length < getRuntimeNumber('minGeminiApiKeyLength') || apiKey.length > getRuntimeNumber('maxGeminiApiKeyLength')) {
+                bot.sendMessage(chatId, `Похоже, это не API-токен. Допустимая длина: от ${getRuntimeNumber('minGeminiApiKeyLength')} до ${getRuntimeNumber('maxGeminiApiKeyLength')} символов. Проверьте значение и попробуйте снова или отправьте /c.`);
                 return;
             }
-
             if (currentKeys.length >= MAX_GEMINI_API_KEYS) {
-                bot.sendMessage(chatId, `Достигнут лимит в ${MAX_GEMINI_API_KEYS} токенов. Удалите ненужный токен через /ai → управление токенами.`);
-                sendAiPanel(chatId, objectLink);
+                objectLink.aiInputMode = '';
+                sendAiPanel(chatId, objectLink, uiController && uiController.currentMessageId(chatId));
                 return;
             }
-
             if (currentKeys.includes(apiKey)) {
+                objectLink.aiInputMode = '';
                 bot.sendMessage(chatId, 'Этот токен уже добавлен.');
-                sendAiPanel(chatId, objectLink);
+                sendAiPanel(chatId, objectLink, uiController && uiController.currentMessageId(chatId));
                 return;
             }
-
-            bot.sendMessage(chatId, 'Проверяю токен тестовым запросом к Gemini…');
-
+            let statusMessage;
+            const previousInputMessageId = objectLink.aiInputMessageId || (uiController && uiController.currentMessageId(chatId));
+            if (previousInputMessageId) {
+                try {
+                    await bot.editMessageText('🔄 <b>ИДЁТ ЗАПРОС</b> — проверяю токен тестовым запросом к Gemini…', { chat_id: chatId, message_id: previousInputMessageId, parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } });
+                    statusMessage = { message_id: previousInputMessageId };
+                } catch (_) { /* fall back to a new status message */ }
+            }
+            if (!statusMessage) statusMessage = await bot.sendMessage(chatId, '🔄 <b>ИДЁТ ЗАПРОС</b> — проверяю токен тестовым запросом к Gemini…', { parse_mode: 'HTML' });
+            objectLink.aiInputMessageId = statusMessage.message_id;
             try {
                 await testGeminiApiKey(apiKey);
-
-                const hadKeys = currentKeys.length > 0;
-
-                objectLink.aiApiKeys = [...currentKeys, apiKey];
-                delete objectLink.aiApiKey;
-
-                if (!hadKeys) {
-                    objectLink.aiFilterEnabled = false;
-                    objectLink.aiCurrentKeyIndex = 0;
-                    objectLink.aiCurrentModelIndex = 0;
-                }
-
-                if (!Number.isInteger(objectLink.aiCurrentKeyIndex) || objectLink.aiCurrentKeyIndex < 0 || objectLink.aiCurrentKeyIndex >= objectLink.aiApiKeys.length) {
-                    objectLink.aiCurrentKeyIndex = 0;
-                }
-
-                if (!Number.isInteger(objectLink.aiCurrentModelIndex) || objectLink.aiCurrentModelIndex < 0 || objectLink.aiCurrentModelIndex >= GEMINI_MODELS.length) {
-                    objectLink.aiCurrentModelIndex = 0;
-                }
-
-                writeUpdatesToFile(objectLink, chatId);
-
-                bot.sendMessage(chatId, `✅ Токен проверен и сохранён. Добавлено токенов: ${objectLink.aiApiKeys.length}/${MAX_GEMINI_API_KEYS}.\n\n${hadKeys ? 'Текущий статус AI-фильтра сохранён.' : 'AI-фильтр пока выключен — включите его через /ai.'}`);
-
-                sendAiPanel(chatId, objectLink);
+                objectLink.aiPendingTokenValue = apiKey;
+                objectLink.aiInputMode = 'apiKeyName';
+                await bot.editMessageText('✅ <b>УСПЕШНО</b> — токен прошёл проверку.\n\nТеперь введите понятное название токена (до указанного в настройках лимита символов).', { chat_id: chatId, message_id: statusMessage.message_id, parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: 'Отмена', callback_data: 'ai_cancel_input' }]] } });
             } catch (error) {
                 console.error('Ошибка проверки Gemini API-токена:', error.message);
-
-                bot.sendMessage(chatId, `❌ Не удалось проверить токен: ${String(error.message).slice(0, 500)}\n\nПроверьте ключ и доступность Gemini API, затем попробуйте снова через /ai.`);
+                objectLink.aiInputMode = '';
+                delete objectLink.aiPendingTokenValue;
+                await bot.editMessageText(`❌ <b>ОШИБКА. ПОПРОБУЙТЕ СНОВА</b>\n\n${String(error.message).slice(0, getRuntimeNumber('aiTokenErrorTextLength'))}`, { chat_id: chatId, message_id: statusMessage.message_id, parse_mode: 'HTML' }).catch(() => {});
+                await delay(getRuntimeNumber('aiTokenErrorNoticeMs'));
+                const panelMessage = await sendAiPanel(chatId, objectLink, statusMessage.message_id);
+                if (panelMessage && panelMessage.message_id && uiController && uiController.updateMessageId) uiController.updateMessageId(chatId, panelMessage.message_id);
+                delete objectLink.aiInputMessageId;
             }
+            return;
+        }
 
+        if (inputMode === 'apiKeyName') {
+            const apiKey = objectLink.aiPendingTokenValue;
+            const keys = getAiApiKeys(objectLink);
+            if (!apiKey || keys.includes(apiKey) || keys.length >= MAX_GEMINI_API_KEYS) {
+                objectLink.aiInputMode = '';
+                delete objectLink.aiPendingTokenValue;
+                sendAiPanel(chatId, objectLink, uiController && uiController.currentMessageId(chatId));
+                return;
+            }
+            const name = input === '.' ? `Токен ${keys.length + 1}` : input.slice(0, getRuntimeNumber('maxGeminiTokenNameLength'));
+            const hadKeys = keys.length > 0;
+            objectLink.aiApiKeys = [...keys, apiKey];
+            objectLink.aiApiKeyNames = [...(Array.isArray(objectLink.aiApiKeyNames) ? objectLink.aiApiKeyNames : []), name];
+            delete objectLink.aiApiKey;
+            delete objectLink.aiPendingTokenValue;
+            objectLink.aiInputMode = '';
+            if (!hadKeys) {
+                objectLink.aiFilterEnabled = false;
+                objectLink.aiCurrentKeyIndex = 0;
+                objectLink.aiCurrentModelIndex = 0;
+            }
+            if (!Number.isInteger(objectLink.aiCurrentKeyIndex) || objectLink.aiCurrentKeyIndex < 0 || objectLink.aiCurrentKeyIndex >= objectLink.aiApiKeys.length) objectLink.aiCurrentKeyIndex = 0;
+            if (!Number.isInteger(objectLink.aiCurrentModelIndex) || objectLink.aiCurrentModelIndex < 0 || objectLink.aiCurrentModelIndex >= GEMINI_MODELS.length) objectLink.aiCurrentModelIndex = 0;
+            const tokenSuccessMessageId = objectLink.aiInputMessageId;
+            delete objectLink.aiInputMessageId;
+            await writeUpdatesToFile(objectLink, chatId);
+            await showTransientAiSuccess(chatId, objectLink, `✅ <b>Токен «${name.replace(/[<>]/g, '')}» успешно сохранён.</b>`, sendAiPanel, tokenSuccessMessageId);
+            return;
+        }
+
+        if (inputMode === 'tokenName') {
+            const index = Number(objectLink.aiPendingRenameIndex);
+            if (!Number.isInteger(index) || !getAiApiKeys(objectLink)[index]) {
+                objectLink.aiInputMode = '';
+                delete objectLink.aiPendingRenameIndex;
+                sendAiTokensPanel(chatId, objectLink, uiController && uiController.currentMessageId(chatId));
+                return;
+            }
+            if (!Array.isArray(objectLink.aiApiKeyNames)) objectLink.aiApiKeyNames = [];
+            while (objectLink.aiApiKeyNames.length < getAiApiKeys(objectLink).length) objectLink.aiApiKeyNames.push(`Токен ${objectLink.aiApiKeyNames.length + 1}`);
+            objectLink.aiApiKeyNames[index] = input.slice(0, getRuntimeNumber('maxGeminiTokenNameLength'));
+            objectLink.aiInputMode = '';
+            delete objectLink.aiPendingRenameIndex;
+            const renameSuccessMessageId = objectLink.aiInputMessageId;
+            delete objectLink.aiInputMessageId;
+            await writeUpdatesToFile(objectLink, chatId);
+            await showTransientAiSuccess(chatId, objectLink, '✅ <b>Название токена обновлено.</b>', sendAiTokensPanel, renameSuccessMessageId);
             return;
         }
     }
@@ -2162,6 +2564,10 @@ bot.on('message', async (message) => {
     }
 
     if (messageText === "/startmonitoring") {
+        if (objectLink.adminBlocked || (adminServer && adminServer.getPermissions(chatId).blocked)) {
+            bot.sendMessage(chatId, 'Доступ к мониторингу ограничен администратором.');
+            return;
+        }
         if (objectLink.ban) {
             bot.sendMessage(chatId, `Вы <b>не можете</b> начать мониторинг\nиз за <b>действующей блокировки</b>.\n\nПопробуйте снова в\n<b>${(objectLink.lastTimeBan).toLocaleString('ru-RU', OPTIONS_FOR_DATE)}</b>`, { parse_mode: 'HTML' });
             return;
@@ -2190,52 +2596,17 @@ bot.on('message', async (message) => {
     }
 
     if (messageText === "/addfilter") {
-        if (objectLink.filters.length >= 5) {
-            bot.sendMessage(chatId, "<b>Достигнуто максимальное количество фильтров!</b>\nУдалите ненужные фильтры командой\n/deletefilter", { parse_mode: 'HTML' });
-            objectLink.isFilterActive = false;
+        if (objectLink.filters.length >= Number(getRuntimeConstant('maxFiltersPerUser'))) {
+            bot.sendMessage(chatId, `<b>Достигнут лимит в ${Number(getRuntimeConstant('maxFiltersPerUser'))} фильтров.</b> Удалите ненужные фильтры через меню «Мои фильтры».`, { parse_mode: 'HTML' });
             return;
         }
-
-        bot.sendMessage(chatId, '<b><i>Выберите категорию:</i></b>', categoriesOpts);
+        await uiController.openAddFilter(chatId, objectLink);
+        return;
     }
 
     if (messageText === "/deletefilter") {
-        if (objectLink.filters.length === 0) {
-            bot.sendMessage(chatId, "Сначала <b>задайте хотя бы один фильтр</b>, чтобы его удалить!\n<b>/addfilter</b>", { parse_mode: 'HTML' });
-            return;
-        }
-
-        bot.sendMessage(chatId, `<i><b>Выберите номер фильтра для удаления:</b></i>\n${objectLink.allFilters()}`, { parse_mode: 'HTML' });
-
-        bot.once('message', async (message) => {
-            if (COMMANDS_ARR.includes(message.text)) { objectLink.isFilterActive = false; return; }
-
-            if (message.text === undefined) {
-                bot.sendMessage(chatId, "<b>Некорректный ввод</b> данных. Попробуйте снова.\n<b>/deletefilter</b>", { parse_mode: 'HTML' });
-                return;
-            }
-
-            const index = parseInt(message.text.trim());
-
-            if (!Number.isInteger(index) || index > objectLink.filters.length || index < 1) {
-                bot.sendMessage(chatId, "<b>Фильтра с таким номером не существует!</b>\nПопробуйте снова.\n/deletefilter", { parse_mode: 'HTML' });
-                return;
-            }
-
-            objectLink.filters.splice(index - 1, 1);
-
-            bot.sendMessage(chatId, "Фильтр <b>успешно удален!</b>\n<b>/infoaboutprogram</b>", { parse_mode: 'HTML' });
-
-            writeUpdatesToFile(objectLink, chatId);
-
-            if (objectLink.filters.length === 0 && objectLink.statusText === objectLink.statusesTxtObj.monitoringOn) {
-                objectLink.statusText = objectLink.statusesTxtObj.monitoringOff;
-
-                writeUpdatesToFile(objectLink, chatId);
-
-                bot.sendMessage(chatId, "Нет ни одного заданного фильтра!\n<b>Мониторинг приостановлен.</b>", { parse_mode: 'HTML' });
-            }
-        });
+        await uiController.openFilters(chatId, objectLink);
+        return;
     }
 
     if (messageText === "/stopmonitoring") {
@@ -2292,7 +2663,7 @@ const isCategoryMatch = (categoryIdCurrent, categoryIdFilter, subcategoryIdFilte
         return current === Number(subcategoryIdFilter);
     }
 
-    return Math.floor(current / 1000) === Math.floor(category / 1000) || current === category;
+    return Math.floor(current / KUFAR_CATEGORY_GROUP_DIVISOR) === Math.floor(category / KUFAR_CATEGORY_GROUP_DIVISOR) || current === category;
 };
 
 async function searchMatch(dataArr) {
@@ -2301,6 +2672,8 @@ async function searchMatch(dataArr) {
             let key = Object.keys(classesExemplars[j])[0];
 
             if (classesExemplars[j][key].statusText === classesExemplars[j][key].statusesTxtObj.monitoringOff) continue;
+            const permissions = adminServer ? adminServer.getPermissions(key) : { blocked: false };
+            if (classesExemplars[j][key].adminBlocked || permissions.blocked) continue;
 
             for (let k = 0; k < classesExemplars[j][key].filters.length; k++) {
                 let filterElement = classesExemplars[j][key].filters[k];
@@ -2322,21 +2695,39 @@ async function searchMatch(dataArr) {
 
 async function sendNotification() {
     while (true) {
+        await waitForMaintenanceRelease();
         for (let i = 0; i < classesExemplars.length; i++) {
+            await waitForMaintenanceRelease();
             let linkArrForAlarms = classesExemplars[i][chatIDS[i]].arrForAlarms;
             let objectLink = classesExemplars[i][chatIDS[i]];
             let aiQueueDetached = false;
 
             if (linkArrForAlarms.length > 0) {
-                const aiWasActive = getAiApiKeys(objectLink).length > 0 && objectLink.aiFilterEnabled;
+                const userPermissions = adminServer ? adminServer.getPermissions(chatIDS[i]) : { aiAllowed: true, auditAllowed: true, blocked: false };
+                if (userPermissions.blocked || objectLink.adminBlocked) {
+                    objectLink.arrForAlarms = [];
+                    continue;
+                }
+                let aiWasActive = getAiApiKeys(objectLink).length > 0 && objectLink.aiFilterEnabled && userPermissions.aiAllowed && !userPermissions.blocked;
 
+                let originalBatch = null;
                 if (aiWasActive) {
-                    const batchToFilter = linkArrForAlarms.slice();
+                    originalBatch = linkArrForAlarms.slice();
 
                     objectLink.arrForAlarms = [];
                     aiQueueDetached = true;
 
-                    linkArrForAlarms = await filterAdsWithAi(objectLink, batchToFilter, chatIDS[i]);
+                    linkArrForAlarms = await filterAdsWithAi(objectLink, originalBatch, chatIDS[i]);
+                    await waitForMaintenanceRelease();
+                    const latestPermissions = adminServer ? adminServer.getPermissions(chatIDS[i]) : userPermissions;
+                    if (latestPermissions.blocked || objectLink.adminBlocked) {
+                        objectLink.arrForAlarms = [];
+                        continue;
+                    }
+                    if (!latestPermissions.aiAllowed) {
+                        linkArrForAlarms = originalBatch;
+                        aiWasActive = false;
+                    }
                 }
 
                 if (aiWasActive) {
@@ -2386,17 +2777,32 @@ async function sendNotification() {
 
                 // Сначала один раз строим коллаж, затем оба бота используют один и тот же Buffer.
                 await prepareAdTelegramPhotos(linkArrForAlarms, 3);
+                await waitForMaintenanceRelease();
 
-                secondBotAudit.sendAuditBatch(chatIDS[i], linkArrForAlarms)
-                    .catch(error => console.error('Ошибка отправки пачки в аудит-бот:', error.message));
+                const latestPermissionsBeforeSend = adminServer ? adminServer.getPermissions(chatIDS[i]) : userPermissions;
+                if (latestPermissionsBeforeSend.blocked || objectLink.adminBlocked) {
+                    objectLink.arrForAlarms = [];
+                    continue;
+                }
+                if (latestPermissionsBeforeSend.auditAllowed && !latestPermissionsBeforeSend.blocked) {
+                    secondBotAudit.sendAuditBatch(chatIDS[i], linkArrForAlarms)
+                        .catch(error => console.error('Ошибка отправки пачки в аудит-бот:', error.message));
+                }
 
                 if (aiWasActive && !getAiSendRejected(objectLink)) {
                     linkArrForAlarms = linkArrForAlarms.filter(ad => ad.aiMark !== '❌');
                 }
 
+                await waitForMaintenanceRelease();
                 if (checkSpamAlarm(objectLink, chatIDS[i], linkArrForAlarms.length)) continue;
 
                 for (let j = 0; j < linkArrForAlarms.length; j++) {
+                    await waitForMaintenanceRelease();
+                    const currentPermissions = adminServer ? adminServer.getPermissions(chatIDS[i]) : userPermissions;
+                    if (currentPermissions.blocked || objectLink.adminBlocked) {
+                        objectLink.arrForAlarms = [];
+                        break;
+                    }
                     const ad = linkArrForAlarms[j];
 
                     const randomEmoji = EMOJIES[Math.floor(Math.random() * EMOJIES.length)];
@@ -2432,13 +2838,13 @@ async function sendNotification() {
                     const messageParts = [
                         `${randomEmoji} ${linkedTitle}`,
                         `Цена: ${escapeHtml(price)}`,
-                        `Описание: ${escapeHtml(String(ad.description || '').slice(0, 500))}`,
+                        `Описание: ${escapeHtml(String(ad.description || '').slice(0, getRuntimeNumber('maxAdDescriptionLength')))}`,
                         `Область: ${escapeHtml(ad.stateTxt || '-')}${ad.townTxt ? ` / ${escapeHtml(ad.townTxt)}` : ''}`,
                         `Категория: ${escapeHtml(ad.categoryTxt || '-')}`,
                         `${sellerLine}, ${phoneStatus}`
                     ];
                     if (aiInfo) messageParts.push(aiInfo);
-                    const messageString = messageParts.join('\n\n').slice(0, 1000);
+                    const messageString = messageParts.join('\n\n').slice(0, getRuntimeNumber('maxAdNotificationLength'));
 
                     const isRejected = ad.aiMark === '❌';
                     const isContractPriceMuted = hasContractPrice && !getAiContractPriceSoundEnabled(objectLink);
@@ -2448,6 +2854,7 @@ async function sendNotification() {
                         disable_web_page_preview: true
                     };
                     const photo = await getAdTelegramPhoto(ad);
+                    await waitForMaintenanceRelease();
 
                     if (!photo) {
                         bot.sendMessage(chatIDS[i], messageString, messageOptions)
@@ -2455,7 +2862,7 @@ async function sendNotification() {
                         continue;
                     }
 
-                    bot.sendPhoto(chatIDS[i], photo, {
+                    sendPhotoWithRetry(bot, chatIDS[i], photo, {
                         caption: messageString,
                         ...messageOptions
                     }).catch(error => {
@@ -2471,16 +2878,18 @@ async function sendNotification() {
             }
         }
 
-        await delay(1000);
+        await delay(getRuntimeNumber('telegramMainNotificationGapMs'));
     }
 }
 sendNotification();
 
 const checkSpamAlarm = (objectLink, chatId, alarmsCount) => {
-    if (alarmsCount > LIMIT_ALARMS_IN_MINUTE) {
+    if (alarmsCount > Number(getRuntimeConstant('maxAlarmsPerMinute'))) {
         objectLink.ban = true;
 
-        let millisecondsBan = objectLink.bansCount * ((LIMIT_MINUTES_FIRST_BAN * 60) * 1000);
+        const firstBanMinutes = Number(getRuntimeConstant('firstBanMinutes'));
+        const banMultiplier = Number(getRuntimeConstant('banMultiplier'));
+        let millisecondsBan = objectLink.bansCount * (firstBanMinutes * TIME_UNITS.SECONDS_PER_MINUTE * TIME_UNITS.MILLISECONDS_PER_SECOND);
         objectLink.lastTimeBan = new Date((new Date()).getTime() + millisecondsBan);
 
         objectLink.arrForAlarms = [];
@@ -2488,9 +2897,9 @@ const checkSpamAlarm = (objectLink, chatId, alarmsCount) => {
         objectLink.statusText = objectLink.statusesTxtObj.monitoringOff;
         objectLink.timeOfExecution = "-";
 
-        bot.sendMessage(chatId, `<b>Мониторинг остановлен</b> на <b>${objectLink.bansCount * LIMIT_MINUTES_FIRST_BAN}</b> минут(ы)\nиз за большого количества\nпотенциальных уведомлений!\n\n<b>Измените фильтры</b> для более узкого\nпоиска и попробуйте снова.\n\nБлокировка до:\n<b>${(objectLink.lastTimeBan).toLocaleString('ru-RU', OPTIONS_FOR_DATE)}</b>`, { parse_mode: 'HTML' });
+        bot.sendMessage(chatId, `<b>Мониторинг остановлен</b> на <b>${objectLink.bansCount * firstBanMinutes}</b> минут(ы)\nиз за большого количества\nпотенциальных уведомлений!\n\n<b>Измените фильтры</b> для более узкого\nпоиска и попробуйте снова.\n\nБлокировка до:\n<b>${(objectLink.lastTimeBan).toLocaleString('ru-RU', OPTIONS_FOR_DATE)}</b>`, { parse_mode: 'HTML' });
 
-        objectLink.bansCount *= STEP_FOR_BANS;
+        objectLink.bansCount *= banMultiplier;
 
         writeUpdatesToFile(objectLink, chatId);
 
@@ -2502,7 +2911,9 @@ const checkSpamAlarm = (objectLink, chatId, alarmsCount) => {
 
 async function checkForRemoveBan() {
     while (true) {
+        await waitForMaintenanceRelease();
         for (let i = 0; i < classesExemplars.length; i++) {
+            await waitForMaintenanceRelease();
             let objectLink = classesExemplars[i][chatIDS[i]];
 
             if (!objectLink.ban) continue;
@@ -2519,7 +2930,7 @@ async function checkForRemoveBan() {
             writeUpdatesToFile(objectLink, chatIDS[i]);
         }
 
-        await delay(CHECK_BAN_TIMEOUT);
+        await delay(getRuntimeNumber('banCheckIntervalMs'));
     }
 }
 checkForRemoveBan();

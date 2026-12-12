@@ -27,6 +27,10 @@ class personalOptions {
         this.aiCustomPrompt = '';
         this.aiFilterEnabled = false;
         this.aiInputMode = '';
+        this.aiApiKeyNames = [];
+        this.profile = {};
+        this.createdAt = new Date().toISOString();
+        this.adminBlocked = false;
 
         this.isFilterActive = false;
         this.statusesTxtObj = {

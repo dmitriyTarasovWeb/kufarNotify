@@ -2,9 +2,10 @@ require('dotenv').config();
 
 const fs = require('fs');
 const path = require('path');
-const TelegramBot = require('node-telegram-bot-api');
+const TelegramBot = require('./telegramCompat.js');
 const details = require('./details.js');
 const { getAdTelegramPhoto } = require('./adMedia.js');
+const { sendPhotoWithRetry } = require('./telegramPhotoSender.js');
 
 const {
     DIRECTORY_PATH,
@@ -17,12 +18,20 @@ const {
 } = require('./constants.js');
 
 const { delay } = require('./helpers.js');
+const { DEFAULT_VALUES } = require('./runtimeConstants.js');
 
 const TOKEN_2 = process.env.TOKEN_2;
 const SUBSCRIBERS_FILE = path.join(DIRECTORY_PATH, 'secondBotSubscribers.json');
-const SECOND_BOT_SEND_GAP = 45;
-const DELAY_BETWEEN_ADS = 1100;
 const lastChatSendTime = new Map();
+let runtimeConstantsProvider = () => ({});
+const getRuntimeConstant = (key, fallback = DEFAULT_VALUES[key]) => {
+    try {
+        const value = runtimeConstantsProvider()?.[key];
+        if (value === undefined || value === null) return fallback;
+        if (typeof value === 'boolean') return value;
+        return Number.isFinite(Number(value)) ? Number(value) : fallback;
+    } catch (_) { return fallback; }
+};
 
 const subscribers = {};
 const chatQueues = new Map();
@@ -30,13 +39,17 @@ const chatQueues = new Map();
 let bot = null;
 let globalSendQueue = Promise.resolve();
 let lastGlobalSendTime = 0;
+let maintenancePaused = false;
+let maintenanceWaitPromise = Promise.resolve();
+let releaseMaintenanceWait = null;
+
+const waitForMaintenance = async () => {
+    while (maintenancePaused) await maintenanceWaitPromise;
+};
 
 if (TOKEN_2) {
     bot = new TelegramBot(TOKEN_2, {
-        polling: {
-            interval: 1000,
-            autoStart: true
-        }
+        polling: { autoStart: true }
     });
 
     bot.on('polling_error', error =>
@@ -91,10 +104,9 @@ const saveSubscribers = () => {
     try {
         fs.mkdirSync(DIRECTORY_PATH, { recursive: true });
 
-        fs.writeFileSync(
-            SUBSCRIBERS_FILE,
-            JSON.stringify(subscribers, null, 2)
-        );
+        const temporaryFile = `${SUBSCRIBERS_FILE}.tmp-${process.pid}-${Date.now()}`;
+        fs.writeFileSync(temporaryFile, JSON.stringify(subscribers, null, 2), { encoding: 'utf8', mode: 0o600 });
+        fs.renameSync(temporaryFile, SUBSCRIBERS_FILE);
     } catch (error) {
         console.error(
             'Ошибка сохранения подписчиков второго бота:',
@@ -118,6 +130,40 @@ const getBotLink = async () => {
 };
 
 const getSubscriber = chatId => subscribers[String(chatId)];
+
+const getSubscriberStatus = chatId => {
+    const subscriber = getSubscriber(chatId);
+    if (!subscriber) return { everStarted: false, enabled: false, banned: false, banUntil: null };
+    return {
+        everStarted: true,
+        enabled: Boolean(subscriber.enabled),
+        banned: Boolean(subscriber.ban),
+        banUntil: subscriber.lastTimeBan || null
+    };
+};
+
+const setSubscriberEnabled = (chatId, enabled) => {
+    const subscriber = getSubscriber(chatId);
+    if (!subscriber) return false;
+    subscriber.enabled = Boolean(enabled);
+    saveSubscribers();
+    return true;
+};
+
+const removeSubscriber = chatId => {
+    const key = String(chatId);
+    if (!Object.prototype.hasOwnProperty.call(subscribers, key)) return false;
+    delete subscribers[key];
+    chatQueues.delete(key);
+    lastChatSendTime.delete(key);
+    saveSubscribers();
+    return true;
+};
+
+const reloadSubscribers = () => {
+    for (const key of Object.keys(subscribers)) delete subscribers[key];
+    readSubscribers();
+};
 
 const getLastTimeBan = subscriber => {
     if (!subscriber.lastTimeBan) return 0;
@@ -157,7 +203,7 @@ const sendGloballyLimited = task => {
     const nextTask = globalSendQueue.catch(() => {}).then(async () => {
         const wait = Math.max(
             0,
-            lastGlobalSendTime + SECOND_BOT_SEND_GAP - Date.now()
+            lastGlobalSendTime + getRuntimeConstant('auditBotGlobalSendGapSeconds') * TIME_UNITS.MILLISECONDS_PER_SECOND - Date.now()
         );
 
         if (wait > 0) await delay(wait);
@@ -183,7 +229,7 @@ const waitForChatRate = async chatId => {
 
     const wait = Math.max(
         0,
-        lastSend + DELAY_BETWEEN_ADS - Date.now()
+        lastSend + getRuntimeConstant('auditBotDelayBetweenAdsMs') - Date.now()
     );
 
     if (wait > 0) await delay(wait);
@@ -227,14 +273,14 @@ const formatAdMessage = (ad, chatId) => {
     const messageParts = [
         linkedTitle,
         `Цена: ${price}`,
-        `Описание: ${escapeHtml(String(ad.description || '').slice(0, 500))}`,
+        `Описание: ${escapeHtml(String(ad.description || '').slice(0, getRuntimeNumber('maxAdDescriptionLength')))}`,
         `Область: ${escapeHtml(ad.stateTxt || '-')}${ad.townTxt ? ` / ${escapeHtml(ad.townTxt)}` : ''}`,
         `Категория: ${escapeHtml(ad.categoryTxt || '-')}`,
         `${sellerLine}, ${phoneStatus}`,
         `[АУДИТ AI] ${aiInfo}`
     ];
 
-    return messageParts.join('\n\n').slice(0, 1000);
+    return messageParts.join('\n\n').slice(0, getRuntimeNumber('maxAdNotificationLength'));
 };
 
 const sendAuditAd = async (chatId, ad) => {
@@ -257,7 +303,7 @@ const sendAuditAd = async (chatId, ad) => {
     }
 
     try {
-        await sendGloballyLimited(() => bot.sendPhoto(chatId, photo, {
+        await sendGloballyLimited(() => sendPhotoWithRetry(bot, chatId, photo, {
             caption: message,
             ...messageOptions
         }));
@@ -271,22 +317,24 @@ const sendAuditAd = async (chatId, ad) => {
 };
 
 const checkSpamAlarm = async (chatId, subscriber, alarmsCount) => {
-    if (alarmsCount <= LIMIT_ALARMS_IN_MINUTE) return false;
+    const maxAlarms = getRuntimeConstant('maxAlarmsPerMinute');
+    if (alarmsCount <= maxAlarms) return false;
 
     subscriber.ban = true;
 
-    const banMinutes =
-        subscriber.bansCount * LIMIT_MINUTES_FIRST_BAN;
+    const firstBanMinutes = getRuntimeConstant('firstBanMinutes');
+    const banMultiplier = getRuntimeConstant('banMultiplier');
+    const banMinutes = subscriber.bansCount * firstBanMinutes;
 
     subscriber.lastTimeBan = new Date(
-        Date.now() + banMinutes * 60 * 1000
+        Date.now() + banMinutes * TIME_UNITS.MILLISECONDS_PER_SECOND * TIME_UNITS.SECONDS_PER_MINUTE
     );
 
     const banUntil = new Date(
         subscriber.lastTimeBan
     ).toLocaleString('ru-RU', OPTIONS_FOR_DATE);
 
-    subscriber.bansCount *= STEP_FOR_BANS;
+    subscriber.bansCount *= banMultiplier;
     saveSubscribers();
 
     await sendText(
@@ -345,7 +393,7 @@ const processAuditBatch = async (chatId, ads) => {
 };
 
 const sendAuditBatch = (chatId, ads) => {
-    if (!bot || !Array.isArray(ads) || ads.length === 0) {
+    if (maintenancePaused || !bot || !Array.isArray(ads) || ads.length === 0) {
         return Promise.resolve(false);
     }
 
@@ -492,7 +540,7 @@ if (bot) {
             await bot.sendMessage(
                 chatId,
                 `Статус аудита: ${subscriber.enabled ? 'включён' : 'выключен'}\n` +
-                `Порог пачки: ${LIMIT_ALARMS_IN_MINUTE} объявлений.\n` +
+                `Порог пачки: ${getRuntimeConstant('maxAlarmsPerMinute')} объявлений.\n` +
                 'Команды: /start, /stopaudit, /status'
             );
         }
@@ -500,7 +548,9 @@ if (bot) {
 
     async function checkForRemoveBan() {
         while (true) {
+            await waitForMaintenance();
             for (const [chatId, subscriber] of Object.entries(subscribers)) {
+                await waitForMaintenance();
                 if (!subscriber.ban) continue;
 
                 const banUntil = getLastTimeBan(subscriber);
@@ -524,14 +574,43 @@ if (bot) {
                 }
             }
 
-            await delay(CHECK_BAN_TIMEOUT);
+            await delay(getRuntimeConstant('banCheckIntervalMs'));
         }
     }
 
     checkForRemoveBan();
 }
 
+const setRuntimeConstants = provider => {
+    runtimeConstantsProvider = typeof provider === 'function' ? provider : () => ({});
+};
+
+const pauseForMaintenance = async () => {
+    if (maintenancePaused) throw new Error('Аудит-бот уже приостановлен для обслуживания.');
+    maintenancePaused = true;
+    maintenanceWaitPromise = new Promise(resolve => { releaseMaintenanceWait = resolve; });
+    if (bot) await bot.pauseUpdates();
+    await Promise.all([...chatQueues.values()].map(task => task.catch(() => {})));
+    await globalSendQueue.catch(() => {});
+};
+
+const resumeFromMaintenance = () => {
+    if (!maintenancePaused) return;
+    maintenancePaused = false;
+    const release = releaseMaintenanceWait;
+    releaseMaintenanceWait = null;
+    if (release) release();
+    if (bot) bot.resumeUpdates();
+};
+
 module.exports = {
     getBotLink,
-    sendAuditBatch
+    sendAuditBatch,
+    getSubscriberStatus,
+    setSubscriberEnabled,
+    removeSubscriber,
+    reloadSubscribers,
+    setRuntimeConstants,
+    pauseForMaintenance,
+    resumeFromMaintenance
 };

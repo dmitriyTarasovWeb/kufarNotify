@@ -5,12 +5,14 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
+const { getRuntimeNumber } = require('./runtimeConstants');
+const { TIME_UNITS, FILE_SIZE_UNITS, HTTP_STATUS, REPORT_SECURITY_CONSTANTS, TEXT_ENCODING_CONSTANTS, DISPLAY_CONSTANTS, TELEGRAM_PROTOCOL_LIMITS } = require('./constants');
 
 const EVENT_TYPES = new Set(['accepted', 'rejected', 'error', 'notice']);
 
 const ERROR_LABELS = {
     AI_TIMEOUT: 'Тайм-аут модели',
-    AI_MODEL_OVERLOADED: 'Модель перегружена (HTTP 503)',
+    AI_MODEL_OVERLOADED: `Модель перегружена (HTTP ${HTTP_STATUS.SERVICE_UNAVAILABLE})`,
     AI_RATE_LIMIT: 'Лимит запросов / квоты Gemini',
     AI_AUTH: 'Ошибка API-ключа или доступа',
     AI_INVALID_RESPONSE: 'Некорректный ответ Gemini',
@@ -44,16 +46,16 @@ const journalCompactionsInProgress = new Set();
 const journalCompactionQueue = [];
 let activeJournalCompactionWorker = false;
 
-const WEEKLY_REPORT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
-const WEEKLY_REPORT_REBUILD_INTERVAL_MS = 10 * 60 * 1000;
-const MAX_WEEKLY_REPORT_CACHE_SIZE = 25;
-const MAX_WEEKLY_REPORT_WORKERS = 2;
-const MAX_PENDING_WEEKLY_REPORT_JOBS = 50;
-const ERROR_REPORT_TTL_MS = 10 * 24 * 60 * 60 * 1000;
-const ERROR_REPORT_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
-const MEMORY_EVENT_RETENTION_MS = 10 * 24 * 60 * 60 * 1000;
-const REPORT_SNAPSHOT_WINDOW_MS = 9 * 24 * 60 * 60 * 1000;
-const MAX_JOURNAL_FILE_BYTES = 20 * 1024 * 1024;
+const weeklyReportTokenTtlMs = () => getRuntimeNumber('weeklyReportTokenTtlHours') * TIME_UNITS.MILLISECONDS_PER_SECOND * TIME_UNITS.SECONDS_PER_MINUTE * TIME_UNITS.MINUTES_PER_HOUR;
+const weeklyReportRebuildIntervalMs = () => getRuntimeNumber('weeklyReportRebuildIntervalMinutes') * TIME_UNITS.MILLISECONDS_PER_SECOND * TIME_UNITS.SECONDS_PER_MINUTE;
+const maxWeeklyReportCacheSize = () => getRuntimeNumber('weeklyReportCacheSize');
+const maxWeeklyReportWorkers = () => getRuntimeNumber('weeklyReportWorkers');
+const maxPendingWeeklyReportJobs = () => getRuntimeNumber('maxPendingWeeklyReportJobs');
+const errorReportTtlMs = () => getRuntimeNumber('errorReportTtlDays') * TIME_UNITS.HOURS_PER_DAY * TIME_UNITS.MINUTES_PER_HOUR * TIME_UNITS.SECONDS_PER_MINUTE * TIME_UNITS.MILLISECONDS_PER_SECOND;
+const errorReportCleanupIntervalMs = () => getRuntimeNumber('errorReportCleanupIntervalMinutes') * TIME_UNITS.MILLISECONDS_PER_SECOND * TIME_UNITS.SECONDS_PER_MINUTE;
+const memoryEventRetentionMs = () => getRuntimeNumber('memoryEventRetentionDays') * TIME_UNITS.HOURS_PER_DAY * TIME_UNITS.MINUTES_PER_HOUR * TIME_UNITS.SECONDS_PER_MINUTE * TIME_UNITS.MILLISECONDS_PER_SECOND;
+const reportSnapshotWindowMs = () => getRuntimeNumber('reportSnapshotWindowDays') * TIME_UNITS.HOURS_PER_DAY * TIME_UNITS.MINUTES_PER_HOUR * TIME_UNITS.SECONDS_PER_MINUTE * TIME_UNITS.MILLISECONDS_PER_SECOND;
+const maxJournalFileBytes = () => getRuntimeNumber('maxJournalFileMb') * FILE_SIZE_UNITS.BYTES_PER_MEGABYTE;
 
 let errorReportCleanupTimer = null;
 let activeWeeklyReportWorkers = 0;
@@ -104,7 +106,7 @@ function readRecentJournalRecordsSync(filePath, chatId, cutoff, now = Date.now()
         fileSize = fs.fstatSync(fd).size;
         position = fileSize;
         let pending = Buffer.alloc(0);
-        const chunkSize = 64 * 1024;
+        const chunkSize = getRuntimeNumber('journalReadChunkKb') * FILE_SIZE_UNITS.BYTES_PER_KILOBYTE;
 
         while (position > 0 && !stop) {
             const length = Math.min(chunkSize, position);
@@ -115,7 +117,7 @@ function readRecentJournalRecordsSync(filePath, chatId, cutoff, now = Date.now()
             let lineEnd = data.length;
 
             for (let i = data.length - 1; i >= 0; i--) {
-                if (data[i] !== 10) continue;
+                if (data[i] !== TEXT_ENCODING_CONSTANTS.LINE_FEED_BYTE) continue;
                 const line = data.subarray(i + 1, lineEnd).toString('utf8');
                 lineEnd = i;
                 const parsed = parseJournalRecord(line, chatId, cutoff, now);
@@ -162,7 +164,7 @@ async function readRecentJournalRecordsAsync(filePath, chatId, cutoff, now = Dat
         fileSize = stat.size;
         let position = fileSize;
         let pending = Buffer.alloc(0);
-        const chunkSize = 64 * 1024;
+        const chunkSize = getRuntimeNumber('journalReadChunkKb') * FILE_SIZE_UNITS.BYTES_PER_KILOBYTE;
         const chunkBuffer = Buffer.allocUnsafe(chunkSize);
 
         while (position > 0 && !stop) {
@@ -173,7 +175,7 @@ async function readRecentJournalRecordsAsync(filePath, chatId, cutoff, now = Dat
             let lineEnd = data.length;
 
             for (let i = data.length - 1; i >= 0; i--) {
-                if (data[i] !== 10) continue;
+                if (data[i] !== TEXT_ENCODING_CONSTANTS.LINE_FEED_BYTE) continue;
                 const line = data.subarray(i + 1, lineEnd).toString('utf8');
                 lineEnd = i;
                 const parsed = parseJournalRecord(line, chatId, cutoff, now);
@@ -224,7 +226,7 @@ function initialize(options = {}) {
     errorEventsById.clear();
 
     const now = Date.now();
-    const memoryCutoff = now - MEMORY_EVENT_RETENTION_MS;
+    const memoryCutoff = now - memoryEventRetentionMs();
     const chatsToCompact = [];
 
     for (const filename of fs.readdirSync(reportDirectory)) {
@@ -245,7 +247,7 @@ function initialize(options = {}) {
                 }
             }
             eventsByChatId.set(String(chatId), userEvents);
-            if (recent.expiredEvents.length || recent.hasOlderHistory || recent.fileSize > MAX_JOURNAL_FILE_BYTES) {
+            if (recent.expiredEvents.length || recent.hasOlderHistory || recent.fileSize > maxJournalFileBytes()) {
                 chatsToCompact.push({ chatId, force: Boolean(recent.expiredEvents.length || recent.hasOlderHistory) });
             }
         } catch (error) {
@@ -256,16 +258,16 @@ function initialize(options = {}) {
 
     configured = true;
 
-    if (!errorReportCleanupTimer) {
-        errorReportCleanupTimer = setInterval(
-            cleanupExpiredErrorReports,
-            ERROR_REPORT_CLEANUP_INTERVAL_MS
-        );
-        if (typeof errorReportCleanupTimer.unref === 'function') errorReportCleanupTimer.unref();
-    }
+    refreshRuntimeSettings();
 
     // Компактация журналов выполняется в отдельном worker thread.
     for (const item of chatsToCompact) scheduleJournalCompaction(item.chatId, item.force);
+}
+
+function refreshRuntimeSettings() {
+    if (errorReportCleanupTimer) clearInterval(errorReportCleanupTimer);
+    errorReportCleanupTimer = setInterval(cleanupExpiredErrorReports, errorReportCleanupIntervalMs());
+    if (typeof errorReportCleanupTimer.unref === 'function') errorReportCleanupTimer.unref();
 }
 
 function ensureInitialized() {
@@ -280,25 +282,25 @@ function createEvent(chatId, payload = {}) {
     const type = EVENT_TYPES.has(payload.type) ? payload.type : 'error';
     return {
         id: crypto.randomUUID(),
-        publicId: crypto.randomBytes(20).toString('hex'),
+        publicId: crypto.randomBytes(REPORT_SECURITY_CONSTANTS.PUBLIC_ID_BYTES).toString('hex'),
         chatId: normalizedChatId,
         timestamp: new Date().toISOString(),
         type,
-        code: toText(payload.code || (type === 'accepted' ? 'AI_ACCEPTED' : type === 'rejected' ? 'AI_REJECTED' : 'AI_UNKNOWN'), 80),
+        code: toText(payload.code || (type === 'accepted' ? 'AI_ACCEPTED' : type === 'rejected' ? 'AI_REJECTED' : 'AI_UNKNOWN'), getRuntimeNumber('maxReportEventCodeLength')),
         title: toText(payload.title || ''),
         message: toText(payload.message || ''),
-        model: toText(payload.model || '', 160),
+        model: toText(payload.model || '', getRuntimeNumber('maxReportModelNameLength')),
         ad: payload.ad && typeof payload.ad === 'object' ? {
-            id: toText(payload.ad.id || '', 100),
+            id: toText(payload.ad.id || '', getRuntimeNumber('maxReportAdIdLength')),
             title: toText(payload.ad.title || ''),
             description: toText(payload.ad.description || ''),
             link: toText(payload.ad.link || ''),
-            category: toText(payload.ad.categoryTxt || payload.ad.category || '', 300),
-            region: toText(payload.ad.stateTxt || payload.ad.region || '', 200),
-            city: toText(payload.ad.townTxt || payload.ad.city || '', 200),
+            category: toText(payload.ad.categoryTxt || payload.ad.category || '', getRuntimeNumber('maxReportCategoryLength')),
+            region: toText(payload.ad.stateTxt || payload.ad.region || '', getRuntimeNumber('reportLocationLabelMaxLength')),
+            city: toText(payload.ad.townTxt || payload.ad.city || '', getRuntimeNumber('reportLocationLabelMaxLength')),
             priceByn: Number.isFinite(Number(payload.ad.priceByn)) ? Number(payload.ad.priceByn) : null,
             reason: toText(payload.ad.aiReason || ''),
-            aiMark: toText(payload.ad.aiMark || '', 20)
+            aiMark: toText(payload.ad.aiMark || '', getRuntimeNumber('maxReportAiMarkLength'))
         } : null,
         metadata: payload.metadata && typeof payload.metadata === 'object' ? payload.metadata : null
     };
@@ -321,12 +323,12 @@ function indexEvent(event) {
 
     const now = Date.now();
     const lastPrune = lastMemoryPruneByChat.get(chatId) || 0;
-    if (now - lastPrune >= 30 * 60 * 1000) {
+    if (now - lastPrune >= getRuntimeNumber('memoryEventPruneIntervalMinutes') * TIME_UNITS.MILLISECONDS_PER_SECOND * TIME_UNITS.SECONDS_PER_MINUTE) {
         pruneOldEventsForChat(chatId, now);
         lastMemoryPruneByChat.set(chatId, now);
         try {
             const logPath = path.join(reportDirectory, `${safeFilePart(chatId)}.jsonl`);
-            if (fs.existsSync(logPath) && fs.statSync(logPath).size > MAX_JOURNAL_FILE_BYTES) {
+            if (fs.existsSync(logPath) && fs.statSync(logPath).size > maxJournalFileBytes()) {
                 scheduleJournalCompaction(chatId);
             }
         } catch (error) {
@@ -365,7 +367,7 @@ function pruneOldEventsForChat(chatId, now = Date.now()) {
     const events = eventsByChatId.get(key);
     if (!events || !events.length) return;
 
-    const cutoff = now - MEMORY_EVENT_RETENTION_MS;
+    const cutoff = now - memoryEventRetentionMs();
     const kept = [];
     for (const event of events) {
         const timestamp = Date.parse(event.timestamp);
@@ -384,7 +386,7 @@ function isErrorReportExpired(event, now = Date.now()) {
     if (!event || event.type !== 'error') return false;
     if (event.reportExpired === true) return true;
     const timestamp = Date.parse(event.timestamp);
-    return Number.isFinite(timestamp) && now - timestamp >= ERROR_REPORT_TTL_MS;
+    return Number.isFinite(timestamp) && now - timestamp >= errorReportTtlMs();
 }
 
 function redactExpiredErrorReport(event) {
@@ -456,15 +458,15 @@ function classifyError(error) {
     const text = `${source.geminiCode || ''} ${source.message || source.error || error || ''}`.toLowerCase();
 
     if (source.isTimeout || /тайм.?аут|timed?\s*out|deadline exceeded|aborterror/.test(text)) return 'AI_TIMEOUT';
-    if (status === 429 || /resource_exhausted|quota[_\s-]?exceeded|rate[_\s-]?limit|too many requests|ошибк.{0,15}лимит|лимит.{0,15}gemini/.test(text)) return 'AI_RATE_LIMIT';
-    if (status === 503 || /model overloaded|service unavailable|http 503|временно перегруж/.test(text)) return 'AI_MODEL_OVERLOADED';
-    if (status === 401 || status === 403 || /api.?key|unauthori[sz]ed|permission denied|forbidden|invalid credential|недействительн.{0,20}ключ/.test(text)) return 'AI_AUTH';
+    if (status === HTTP_STATUS.TOO_MANY_REQUESTS || /resource_exhausted|quota[_\s-]?exceeded|rate[_\s-]?limit|too many requests|ошибк.{0,15}лимит|лимит.{0,15}gemini/.test(text)) return 'AI_RATE_LIMIT';
+    if (status === HTTP_STATUS.SERVICE_UNAVAILABLE || /model overloaded|service unavailable|http 503|временно перегруж/.test(text)) return 'AI_MODEL_OVERLOADED';
+    if (status === HTTP_STATUS.UNAUTHORIZED || status === HTTP_STATUS.FORBIDDEN || /api.?key|unauthori[sz]ed|permission denied|forbidden|invalid credential|недействительн.{0,20}ключ/.test(text)) return 'AI_AUTH';
     if (/json|decisions|некорректн.{0,20}ответ|пуст.{0,15}ответ|не вернул решение|missing decision/.test(text)) return /не вернул решение|missing decision/.test(text) ? 'AI_MISSING_DECISION' : 'AI_INVALID_RESPONSE';
     if (/blocked|blockreason|safety|policy violation|заблокирован/.test(text)) return 'AI_BLOCKED';
     if (/econn|enotfound|eai_again|socket|network|fetch failed|connection reset/.test(text)) return 'AI_NETWORK';
-    if (status >= 500) return 'AI_SERVER_ERROR';
-    if (status === 400 || /invalid_argument|bad request/.test(text)) return 'AI_BAD_REQUEST';
-    if (status >= 400) return 'AI_HTTP_ERROR';
+    if (status >= HTTP_STATUS.INTERNAL_SERVER_ERROR) return 'AI_SERVER_ERROR';
+    if (status === HTTP_STATUS.BAD_REQUEST || /invalid_argument|bad request/.test(text)) return 'AI_BAD_REQUEST';
+    if (status >= HTTP_STATUS.BAD_REQUEST) return 'AI_HTTP_ERROR';
     return 'AI_UNKNOWN';
 }
 
@@ -510,13 +512,13 @@ function recordBatchError(chatId, ads, model, code) {
     const errorCode = code || batch[0].aiErrorCode || classifyError(batch[0].aiReason || 'AI error');
     const errorCodeCounts = {};
     for (const ad of batch) {
-        const itemCode = toText(ad.aiErrorCode || errorCode, 80);
+        const itemCode = toText(ad.aiErrorCode || errorCode, getRuntimeNumber('maxReportEventCodeLength'));
         errorCodeCounts[itemCode] = (errorCodeCounts[itemCode] || 0) + 1;
     }
 
     // Сохраняем все объявления из пачки, чтобы подробный отчёт не терял ошибки.
     const batchAds = batch.map(ad => ({
-        id: toText(ad.id || '', 100),
+        id: toText(ad.id || '', getRuntimeNumber('maxReportAdIdLength')),
         title: toText(ad.title || 'Без названия'),
         description: toText(ad.description || ''),
         link: toText(ad.link || ''),
@@ -525,7 +527,7 @@ function recordBatchError(chatId, ads, model, code) {
         city: toText(ad.townTxt || ''),
         priceByn: Number.isFinite(Number(ad.priceByn)) ? Number(ad.priceByn) : null,
         reason: toText(ad.aiReason || ''),
-        code: toText(ad.aiErrorCode || errorCode, 80)
+        code: toText(ad.aiErrorCode || errorCode, getRuntimeNumber('maxReportEventCodeLength'))
     }));
     const firstAd = batch[0];
     const report = appendEvent(chatId, {
@@ -575,7 +577,7 @@ function getReportButton(chatId, publicId) {
     if (!event || String(event.chatId) !== String(chatId)) return null;
     const url = getReportUrl(chatId, publicId);
     if (url) return { text: '📄 Подробный отчёт об ошибке', url };
-    return { text: '📄 Подробный отчёт об ошибке', callback_data: `ai_report_${String(publicId)}`.slice(0, 64) };
+    return { text: '📄 Подробный отчёт об ошибке', callback_data: `ai_report_${String(publicId)}`.slice(0, TELEGRAM_PROTOCOL_LIMITS.CALLBACK_DATA_MAX_BYTES) };
 }
 
 function getEvent(publicId) {
@@ -621,10 +623,10 @@ function getDateParts(dateOrTimestamp) {
 
 function getLastSevenDateKeys() {
     const nowParts = getDateParts(new Date());
-    const start = Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day, 12, 0, 0);
+    const start = Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day, DISPLAY_CONSTANTS.REPORT_DATE_ANCHOR_HOUR, 0, 0);
     const keys = [];
     for (let offset = 6; offset >= 0; offset--) {
-        const noon = new Date(start - offset * 86400000);
+        const noon = new Date(start - offset * TIME_UNITS.MILLISECONDS_PER_SECOND * TIME_UNITS.SECONDS_PER_MINUTE * TIME_UNITS.MINUTES_PER_HOUR * TIME_UNITS.HOURS_PER_DAY);
         keys.push(getDateParts(noon).dateKey);
     }
     return keys;
@@ -639,7 +641,7 @@ function getWeekdayOrder(dateKey) {
 function formatDate(dateKey) {
     const [year, month, day] = dateKey.split('-').map(Number);
     return new Intl.DateTimeFormat('ru-RU', { timeZone: 'UTC', day: '2-digit', month: 'short', year: 'numeric' })
-        .format(new Date(Date.UTC(year, month - 1, day, 12)));
+        .format(new Date(Date.UTC(year, month - 1, day, DISPLAY_CONSTANTS.REPORT_DATE_ANCHOR_HOUR)));
 }
 
 function formatDateTime(timestamp) {
@@ -680,13 +682,13 @@ function summarize(events) {
         else if (event.type === 'notice') summary.notices++;
     }
     summary.total = summary.accepted + summary.rejected + summary.errors;
-    summary.successRate = summary.total ? Math.round((summary.accepted / summary.total) * 100) : 0;
+    summary.successRate = summary.total ? Math.round((summary.accepted / summary.total) * DISPLAY_CONSTANTS.PERCENTAGE_SCALE) : 0;
     return summary;
 }
 
 function shortTime(event) {
     const parts = getDateParts(event.timestamp);
-    return `${String(parts.hour).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')}:${String(parts.second).padStart(2, '0')}`;
+    return `${String(parts.hour).padStart(DISPLAY_CONSTANTS.TWO_DIGIT_HOUR_WIDTH, '0')}:${String(parts.minute).padStart(DISPLAY_CONSTANTS.TWO_DIGIT_HOUR_WIDTH, '0')}:${String(parts.second).padStart(DISPLAY_CONSTANTS.TWO_DIGIT_HOUR_WIDTH, '0')}`;
 }
 
 function renderEventHtml(event) {
@@ -696,7 +698,7 @@ function renderEventHtml(event) {
     const status = isError ? 'ОШИБКА' : (isNotice ? 'УВЕДОМЛЕНИЕ' : (event.type === 'rejected' ? 'ОТКЛОНЕНО AI' : 'ПРИНЯТО AI'));
     const badgeClass = isError ? 'red' : (isNotice ? 'blue' : (event.type === 'rejected' ? 'muted' : 'green'));
     const ad = event.ad || {};
-    const detailText = event.reportExpired ? 'Подробности удалены по истечении срока хранения (10 дней).' : String(event.message || ad.reason || 'Подробности не сохранены.');
+    const detailText = event.reportExpired ? `Подробности удалены по истечении срока хранения (${getRuntimeNumber('errorReportTtlDays')} дн.).` : String(event.message || ad.reason || 'Подробности не сохранены.');
     const safeLink = /^https?:\/\//i.test(ad.link || '') ? ad.link : '';
     const batchAds = event.metadata && Array.isArray(event.metadata.batchAds) ? event.metadata.batchAds : [];
     const batchAdsHtml = batchAds.length
@@ -776,7 +778,7 @@ function buildWeeklyReport(chatId, eventsOverride) {
         dateKey,
         events: [],
         summary: makeSummary(),
-        hours: Array.from({ length: 24 }, (_, hour) => makeHour(hour))
+        hours: Array.from({ length: TIME_UNITS.HOURS_PER_DAY }, (_, hour) => makeHour(hour))
     }]));
     const total = makeSummary();
     const errorCounts = new Map();
@@ -828,16 +830,16 @@ function buildWeeklyReport(chatId, eventsOverride) {
     }
 
     total.total = total.accepted + total.rejected + total.errors;
-    total.successRate = total.total ? Math.round((total.accepted / total.total) * 100) : 0;
+    total.successRate = total.total ? Math.round((total.accepted / total.total) * DISPLAY_CONSTANTS.PERCENTAGE_SCALE) : 0;
     const dailyRows = dateKeys.map(dateKey => dailyRowsByKey.get(dateKey));
     for (const day of dailyRows) {
         day.summary.total = day.summary.accepted + day.summary.rejected + day.summary.errors;
-        day.summary.successRate = day.summary.total ? Math.round((day.summary.accepted / day.summary.total) * 100) : 0;
+        day.summary.successRate = day.summary.total ? Math.round((day.summary.accepted / day.summary.total) * DISPLAY_CONSTANTS.PERCENTAGE_SCALE) : 0;
     }
 
     // События журнала уже идут по времени; добавляем их в нужный час за один проход.
 
-    const hourTotals = Array.from({ length: 24 }, (_, hour) => ({ hour, accepted: 0, rejected: 0, errors: 0, notices: 0 }));
+    const hourTotals = Array.from({ length: TIME_UNITS.HOURS_PER_DAY }, (_, hour) => ({ hour, accepted: 0, rejected: 0, errors: 0, notices: 0 }));
     for (const day of dailyRows) {
         for (const hour of day.hours) {
             hourTotals[hour.hour].accepted += hour.accepted;
@@ -870,13 +872,13 @@ function buildWeeklyReport(chatId, eventsOverride) {
             const eventsHtml = hour.detailRows.length
                 ? hour.detailRows.map(row => renderEventHtml(row.event)).join('')
                 : '<div class="empty">В этом часу нет ошибок или уведомлений.</div>';
-            return `<details class="hour"><summary><span class="hour-time">${String(hour.hour).padStart(2, '0')}:00</span><span class="hour-counts"><span>✅ ${hour.accepted}</span><span>↘ ${hour.rejected}</span><span><span class="dot red"></span>${hour.errors}</span><span><span class="dot blue"></span>${hour.notices}</span></span><span class="chev">⌄</span></summary><div class="hour-events">${eventsHtml}</div></details>`;
+            return `<details class="hour"><summary><span class="hour-time">${String(hour.hour).padStart(DISPLAY_CONSTANTS.TWO_DIGIT_HOUR_WIDTH, '0')}:00</span><span class="hour-counts"><span>✅ ${hour.accepted}</span><span>↘ ${hour.rejected}</span><span><span class="dot red"></span>${hour.errors}</span><span><span class="dot blue"></span>${hour.notices}</span></span><span class="chev">⌄</span></summary><div class="hour-events">${eventsHtml}</div></details>`;
         }).join('');
         return `<details class="day"><summary class="day-summary"><span class="day-name">${escapeHtml(dayName(day.dateKey))}<span class="date-label">${escapeHtml(formatDate(day.dateKey))}</span></span><span class="counts"><span class="count">✅ Принято: ${s.accepted}</span><span class="count">↘ Отклонено: ${s.rejected}</span><span class="count"><span class="dot red"></span>Ошибки: ${s.errors}</span><span class="count"><span class="dot blue"></span>Уведомления: ${s.notices}</span></span><span class="chev">⌄</span></summary><div class="day-body"><div class="hour-list">${hourRows}</div></div></details>`;
     }).join('');
 
     const bestDayText = bestDay && bestDay.summary.accepted > 0 ? `${dayName(bestDay.dateKey)}, ${formatDate(bestDay.dateKey)} · ${bestDay.summary.accepted} принятых` : 'Пока недостаточно данных';
-    const bestHourText = bestHour && bestHour.accepted > 0 ? `${String(bestHour.hour).padStart(2, '0')}:00–${String((bestHour.hour + 1) % 24).padStart(2, '0')}:00 · ${bestHour.accepted} принятых` : 'Пока недостаточно данных';
+    const bestHourText = bestHour && bestHour.accepted > 0 ? `${String(bestHour.hour).padStart(DISPLAY_CONSTANTS.TWO_DIGIT_HOUR_WIDTH, '0')}:00–${String((bestHour.hour + 1) % TIME_UNITS.HOURS_PER_DAY).padStart(DISPLAY_CONSTANTS.TWO_DIGIT_HOUR_WIDTH, '0')}:00 · ${bestHour.accepted} принятых` : 'Пока недостаточно данных';
     const codesTable = errorCounts.size
         ? `<table class="code-table"><thead><tr><th>Код</th><th>Классификация</th><th>Количество</th></tr></thead><tbody>${Array.from(errorCounts.entries()).sort((a, b) => b[1] - a[1]).map(([code, count]) => `<tr><td><code>${escapeHtml(code)}</code></td><td>${escapeHtml(getErrorLabel(code))}</td><td><span style="color:var(--red)">${count}</span></td></tr>`).join('')}</tbody></table>`
         : '<div class="empty">За выбранный период ошибок не зарегистрировано.</div>';
@@ -904,7 +906,7 @@ function dayName(dateKey) {
 async function readWeeklyReportEventsFromJournal(chatId) {
     const filePath = path.join(reportDirectory, `${safeFilePart(chatId)}.jsonl`);
     if (!fs.existsSync(filePath)) return [];
-    const cutoff = Date.now() - REPORT_SNAPSHOT_WINDOW_MS;
+    const cutoff = Date.now() - reportSnapshotWindowMs();
     const { events: recentEvents } = await readRecentJournalRecordsAsync(filePath, chatId, cutoff, Date.now());
     return recentEvents.map(saved => {
         const expired = saved.type === 'error' && isErrorReportExpired(saved);
@@ -964,7 +966,7 @@ function scheduleJournalCompaction(chatId, force = false) {
     const key = String(chatId);
     if (journalCompactionsInProgress.has(key) || journalCompactionQueue.includes(key)) return;
     const lastCompaction = lastJournalCompactionByChat.get(key) || 0;
-    if (!force && Date.now() - lastCompaction < 6 * 60 * 60 * 1000) return;
+    if (!force && Date.now() - lastCompaction < getRuntimeNumber('journalCompactionMinimumIntervalHours') * TIME_UNITS.MILLISECONDS_PER_SECOND * TIME_UNITS.SECONDS_PER_MINUTE * TIME_UNITS.MINUTES_PER_HOUR) return;
     journalCompactionsInProgress.add(key);
     journalCompactionQueue.push(key);
     pumpJournalCompactionQueue();
@@ -1013,8 +1015,8 @@ function pumpJournalCompactionQueue() {
                 task: 'compact-journal',
                 chatId,
                 reportDirectory,
-                retentionMs: MEMORY_EVENT_RETENTION_MS,
-                errorReportTtlMs: ERROR_REPORT_TTL_MS
+                retentionMs: memoryEventRetentionMs(),
+                errorReportTtlMs: errorReportTtlMs()
             }
         });
         worker.once('message', message => { result = message; });
@@ -1030,7 +1032,7 @@ function pumpJournalCompactionQueue() {
 }
 
 function pumpWeeklyReportWorkers() {
-    while (activeWeeklyReportWorkers < MAX_WEEKLY_REPORT_WORKERS && weeklyReportWorkerQueue.length) {
+    while (activeWeeklyReportWorkers < maxWeeklyReportWorkers() && weeklyReportWorkerQueue.length) {
         const job = weeklyReportWorkerQueue.shift();
         activeWeeklyReportWorkers++;
         let settled = false;
@@ -1077,7 +1079,7 @@ function pumpWeeklyReportWorkers() {
 
 function renderWeeklyReportInWorker(chatId) {
     return new Promise((resolve, reject) => {
-        if (activeWeeklyReportWorkers >= MAX_WEEKLY_REPORT_WORKERS && weeklyReportWorkerQueue.length >= MAX_PENDING_WEEKLY_REPORT_JOBS) {
+        if (activeWeeklyReportWorkers >= maxWeeklyReportWorkers() && weeklyReportWorkerQueue.length >= maxPendingWeeklyReportJobs()) {
             reject(new Error('Слишком много запросов на отчёт одновременно. Повторите попытку через минуту.'));
             return;
         }
@@ -1100,7 +1102,7 @@ function evictOldWeeklyReports() {
     for (const entry of [...weeklyReportsByChatId.values()]) {
         if (entry.expiresAt <= now) removeWeeklyReportEntry(entry);
     }
-    while (weeklyReportsByChatId.size > MAX_WEEKLY_REPORT_CACHE_SIZE) {
+    while (weeklyReportsByChatId.size > maxWeeklyReportCacheSize()) {
         let oldest = null;
         for (const entry of weeklyReportsByChatId.values()) {
             if (!oldest || entry.lastUsedAt < oldest.lastUsedAt) oldest = entry;
@@ -1118,7 +1120,7 @@ async function createWeeklyReportLink(chatId) {
     const normalizedChatId = String(chatId);
     const now = Date.now();
     const cached = weeklyReportsByChatId.get(normalizedChatId);
-    if (cached && cached.filePath && fs.existsSync(cached.filePath) && cached.expiresAt > now && now - cached.generatedAt < WEEKLY_REPORT_REBUILD_INTERVAL_MS) {
+    if (cached && cached.filePath && fs.existsSync(cached.filePath) && cached.expiresAt > now && now - cached.generatedAt < weeklyReportRebuildIntervalMs()) {
         cached.lastUsedAt = now;
         return {
             summary: cached.summary,
@@ -1140,11 +1142,11 @@ async function createWeeklyReportLink(chatId) {
 
         if (!entry || entry.expiresAt <= completedAt) {
             if (entry) removeWeeklyReportEntry(entry);
-            const token = crypto.randomBytes(20).toString('hex');
+            const token = crypto.randomBytes(REPORT_SECURITY_CONSTANTS.PUBLIC_ID_BYTES).toString('hex');
             entry = {
                 chatId: normalizedChatId,
                 token,
-                expiresAt: completedAt + WEEKLY_REPORT_TOKEN_TTL_MS,
+                expiresAt: completedAt + weeklyReportTokenTtlMs(),
                 generatedAt: completedAt,
                 lastUsedAt: completedAt,
                 filePath: report.filePath,
@@ -1228,11 +1230,11 @@ function handleHttpRequest(req, res) {
     } catch (_) {
         return false;
     }
-    const weeklyMatch = pathname.match(/^\/ai-report-weekly\/([a-f0-9]{40})\/?$/i);
-    const match = pathname.match(/^\/ai-report\/([a-f0-9]{40})\/?$/i);
+    const weeklyMatch = pathname.match(new RegExp(`^/ai-report-weekly/([a-f0-9]{${REPORT_SECURITY_CONSTANTS.PUBLIC_ID_HEX_LENGTH}})/?$`, 'i'));
+    const match = pathname.match(new RegExp(`^/ai-report/([a-f0-9]{${REPORT_SECURITY_CONSTANTS.PUBLIC_ID_HEX_LENGTH}})/?$`, 'i'));
     if (!weeklyMatch && !match) return false;
     if (req.method !== 'GET') {
-        res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8', 'Allow': 'GET' });
+        res.writeHead(HTTP_STATUS.METHOD_NOT_ALLOWED, { 'Content-Type': 'text/plain; charset=utf-8', 'Allow': 'GET' });
         res.end('Method Not Allowed');
         return true;
     }
@@ -1249,7 +1251,7 @@ function handleHttpRequest(req, res) {
         const entry = weeklyReportTokens.get(token);
         if (!entry || entry.expiresAt <= Date.now() || !entry.filePath || !fs.existsSync(entry.filePath)) {
             if (entry) removeWeeklyReportEntry(entry);
-            res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.writeHead(HTTP_STATUS.NOT_FOUND, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
             res.end(htmlDocument('Ссылка устарела', 'Ссылка на недельный отчёт больше не действует. Запросите новый отчёт в меню /ai.', '<section class="panel"><p>Откройте меню /ai и нажмите «Отчёт о работе AI за последнюю неделю», чтобы создать новую ссылку.</p></section>'));
             return true;
         }
@@ -1259,31 +1261,32 @@ function handleHttpRequest(req, res) {
         stream.once('error', error => {
             console.error('Не удалось прочитать HTML-отчёт AI:', error.message);
             if (!res.headersSent) {
-                res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+                res.writeHead(HTTP_STATUS.NOT_FOUND, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
                 res.end('Отчёт временно недоступен. Запросите его повторно в меню /ai.');
             } else {
                 res.destroy(error);
             }
         });
-        res.writeHead(200, responseHeaders);
+        res.writeHead(HTTP_STATUS.OK, responseHeaders);
         stream.pipe(res);
         return true;
     }
 
     const event = getEvent(match[1]);
     if (!event) {
-        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.writeHead(HTTP_STATUS.NOT_FOUND, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(htmlDocument('Отчёт не найден', 'Запись отсутствует в журнале AI.', '<section class="panel"><p>Запись отсутствует в журнале AI.</p></section>'));
         return true;
     }
 
-    res.writeHead(200, responseHeaders);
+    res.writeHead(HTTP_STATUS.OK, responseHeaders);
     res.end(renderSingleReportHtml(event));
     return true;
 }
 
 module.exports = {
     initialize,
+    refreshRuntimeSettings,
     classifyError,
     getErrorLabel,
     recordAdOutcome,
@@ -1314,11 +1317,11 @@ if (!isMainThread && workerData && (workerData.task === 'weekly-report' || worke
                     parentPort.postMessage({ ok: true, tempPath: null });
                     return;
                 }
-                const cutoff = Date.now() - Number(workerData.retentionMs || MEMORY_EVENT_RETENTION_MS);
+                const cutoff = Date.now() - Number(workerData.retentionMs || memoryEventRetentionMs());
                 const now = Date.now();
                 const { events } = await readRecentJournalRecordsAsync(filePath, chatId, cutoff, now);
                 for (const event of events) {
-                    if (event.type === 'error' && now - Date.parse(event.timestamp) >= Number(workerData.errorReportTtlMs || ERROR_REPORT_TTL_MS)) {
+                    if (event.type === 'error' && now - Date.parse(event.timestamp) >= Number(workerData.errorReportTtlMs || errorReportTtlMs())) {
                         redactExpiredErrorReport(event);
                     }
                 }
@@ -1340,7 +1343,7 @@ if (!isMainThread && workerData && (workerData.task === 'weekly-report' || worke
             await fs.promises.mkdir(outputDirectory, { recursive: true });
             const outputPath = path.join(
                 outputDirectory,
-                `ai-report-${safeFilePart(chatId)}-${crypto.randomBytes(12).toString('hex')}.html`
+                `ai-report-${safeFilePart(chatId)}-${crypto.randomBytes(REPORT_SECURITY_CONSTANTS.REPORT_FILE_SUFFIX_BYTES).toString('hex')}.html`
             );
             await fs.promises.writeFile(outputPath, report.html, 'utf8');
             parentPort.postMessage({

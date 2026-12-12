@@ -1,28 +1,23 @@
 {
-  "name": "kufar_notify",
-  "version": "1.0.0",
-  "description": "Kufar parcer (kufar.by) which sends info about new items using unique parameters which configurate in telegram bot. @kufarNotifyBot",
+  "name": "kufar-notify",
+  "version": "2.0.6",
+  "private": true,
+  "description": "KUFAR NOTIFY — мониторинг объявлений Kufar с Telegram-ботами и AI-фильтрацией",
   "main": "app.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
-    "start": "pm2 start app.js"
+    "start": "node app.js",
+    "admin:reset": "node reset-admin.js",
+    "check": "node --check app.js && node --check constants.js && node --check runtimeConstants.js && node --check reset-admin.js && node --check secondBot.js && node --check telegramCompat.js && node --check telegramBtnCases.js && node --check telegramFileUrl.js && node --check telegramKeyboard.js && node --check telegramPhotoSender.js && node --check publicUrls.js && node --check chatSerialQueue.js && node --check updatePauseGate.js && node --check uiController.js && node --check adminServer.js && node --check backup.js && node --check systemMetrics.js && node --check helpers.js && node --check public/admin.js && node --test && node --check adMedia.js && node --check test/ad-media.test.js"
   },
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/dmitriyTarasovWeb/kufarNotify"
-  },
-  "keywords": [
-    "kufar",
-    "bot"
-  ],
-  "author": "dmitriyTarasovWeb",
-  "license": "MIT",
   "dependencies": {
-    "dotenv": "^18.0.9",
-    "fs": "^0.0.1-security",
-    "lodash": "^4.18.1",
-    "node-telegram-bot-api": "0.67.0",
-    "path": "^0.12.7",
-    "pm2": "^7.1.1",
-    "sharp": "^0.35.5"
+    "@grammyjs/runner": "2.0.3",
+    "dotenv": "^16.6.1",
+    "grammy": "1.48.0",
+    "lodash": "^4.17.21",
+    "sharp": "^0.34.5"
   }
 }

@@ -1,17 +1,21 @@
+const { HTTP_STATUS, TIME_UNITS, NETWORK_FETCH_RETRY_DELAY_MS } = require('./constants');
+const { getRuntimeNumber } = require('./runtimeConstants');
+
 async function fetchData(url) {
     while(true) {
         try {
             const response = await fetch(url, {method: 'GET'})
 
             if (!response.ok) {
-                if (response.status === 404) return false
+                if (response.status === HTTP_STATUS.NOT_FOUND) return false
                 throw new Error('Network response was not ok: ' + response.status)
             }
 
             return await response.json()
         } catch (error) {
+            systemMetrics.recordNetworkError({ source: 'kufar-fetch', status: error && error.statusCode || null, message: String(error.message || error).slice(0, getRuntimeNumber('maxNetworkErrorMessageLength')) });
             console.log("ОШИБКА ПРИ ПОЛУЧЕНИИ ОБЪЕКТА: " + error.message, url)
-            await delay(1000)
+            await delay(NETWORK_FETCH_RETRY_DELAY_MS)
         }
     }
 }
@@ -56,13 +60,15 @@ async function getSecondPagesData(objects, CONCURRENCY, REGUEST_INTERVAL_START, 
 
 
 
-const millisecOfTwoDates = (firstDate, secondDate) => (firstDate - secondDate) / 1000;
+const systemMetrics = require('./systemMetrics.js');
+
+const millisecOfTwoDates = (firstDate, secondDate) => (firstDate - secondDate) / TIME_UNITS.MILLISECONDS_PER_SECOND;
 
 const timeStr = (timeWork) => {
 
-    if (timeWork < 60) return timeWork.toFixed(1) + " секунд";
-    if (timeWork >= 60 && timeWork < 3600) return (timeWork / 60).toFixed(1) + " минут";
-    if (timeWork >= 3600) return (timeWork / 60 / 60).toFixed(1) + " часов";
+    if (timeWork < TIME_UNITS.SECONDS_PER_MINUTE) return timeWork.toFixed(1) + " секунд";
+    if (timeWork >= TIME_UNITS.SECONDS_PER_MINUTE && timeWork < TIME_UNITS.SECONDS_PER_MINUTE * TIME_UNITS.MINUTES_PER_HOUR) return (timeWork / TIME_UNITS.SECONDS_PER_MINUTE).toFixed(1) + " минут";
+    if (timeWork >= TIME_UNITS.SECONDS_PER_MINUTE * TIME_UNITS.MINUTES_PER_HOUR) return (timeWork / TIME_UNITS.SECONDS_PER_MINUTE / TIME_UNITS.MINUTES_PER_HOUR).toFixed(1) + " часов";
 
     return timeWork + " секунд";
 }
@@ -111,7 +117,7 @@ const changeKeyboard = (newText, keyboard, chatId, message_id, bot)=>{
 
 const executionTime = (firstTime)=>{
 
-    let seconds = (new Date().getTime() - firstTime)/1000
+    let seconds = (new Date().getTime() - firstTime) / TIME_UNITS.MILLISECONDS_PER_SECOND
     if(seconds < 0) throw new RangeError ("Переданная дата смотрит в будущее")
 
     return seconds
