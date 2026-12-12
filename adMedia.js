@@ -15,7 +15,7 @@ const COLLAGE_CHROMA_SUBSAMPLING = '4:4:4';
 const COLLAGE_MAX_COLUMNS = 3;
 
 const COLLAGE_PREPARE_CONCURRENCY = 2;
-const MAX_ACTIVE_COLLAGES = 2;
+const MAX_ACTIVE_COLLAGES = 1;
 const COLLAGE_IMAGE_WORKERS = 2;
 
 const MAX_TELEGRAM_PHOTO_BYTES = 9500000;
@@ -24,6 +24,10 @@ const MAX_TELEGRAM_DIMENSION_SUM = 9800;
 let sharpInstance;
 let activeCollages = 0;
 const collageWaiters = [];
+
+const sharp = require('sharp');
+sharp.cache(false);     
+sharp.concurrency(1);
 
 function getSharp() {
     if (!sharpInstance) sharpInstance = require('sharp');
@@ -101,7 +105,7 @@ async function fitTelegramPhotoSize(sharp, imageBuffer, width, height) {
     if (imageBuffer.length <= MAX_TELEGRAM_PHOTO_BYTES) return imageBuffer;
 
     let result = await sharp(imageBuffer)
-        .jpeg({ quality: 93, chromaSubsampling: '4:2:0' })
+        .jpeg({ quality: 92, chromaSubsampling: '4:2:0' })
         .toBuffer();
 
     let currentWidth = width;
@@ -118,7 +122,7 @@ async function fitTelegramPhotoSize(sharp, imageBuffer, width, height) {
 
         result = await sharp(result)
             .resize(currentWidth, currentHeight, { fit: 'fill' })
-            .jpeg({ quality: 91, chromaSubsampling: '4:2:0' })
+            .jpeg({ quality: 92, chromaSubsampling: '4:2:0' })
             .toBuffer();
     }
 
@@ -155,7 +159,7 @@ async function createCollageInternal(imageUrls) {
                         chromaSubsampling: COLLAGE_CHROMA_SUBSAMPLING
                     })
                     .toBuffer();
-
+                originalBuffer = null; 
                 if (!tileBuffer.length) continue;
 
                 tileBuffers[index] = tileBuffer;

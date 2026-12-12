@@ -943,7 +943,7 @@ const MAX_AI_SOURCE_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_AI_SOURCE_BYTES_PER_AD = 32 * 1024 * 1024;
 // Inline image data is base64-expanded by about 33%; keep a margin under Gemini's 20 MB request limit.
 const MAX_AI_INLINE_IMAGE_BYTES_PER_REQUEST = 11 * 1024 * 1024;
-const MAX_AI_IMAGE_DIMENSION = 2560;
+const MAX_AI_IMAGE_DIMENSION = 2048;
 const AI_IMAGE_DOWNLOAD_TIMEOUT_MS = 10000;
 
 let sharpForAiPhotos;
@@ -1125,7 +1125,7 @@ const processAiPhotoBuffer = async (sourceBuffer, maxDimension = MAX_AI_IMAGE_DI
             fit: 'inside',
             withoutEnlargement: true
         })
-        .jpeg({ quality: 100, chromaSubsampling: '4:4:4' })
+        .jpeg({ quality: 92, chromaSubsampling: '4:2:0' })
         .toBuffer({ resolveWithObject: true });
 
     return {
@@ -1175,7 +1175,7 @@ const prepareAiPhotosForAd = async (ad, adId) => {
 
     // Сначала сохраняем максимум деталей: 2560 px и JPEG quality 100.
     // Если общий inline-пакет слишком велик, уменьшаем разрешение, но не quality.
-    const maxDimensions = [MAX_AI_IMAGE_DIMENSION, 2048, 1792, 1536, 1280, 1024];
+   const maxDimensions = [2048, 1792, 1536, 1280, 1024];
     let processedPhotos = [];
 
     for (let i = 0; i < maxDimensions.length; i++) {
@@ -1503,10 +1503,7 @@ const getGeminiModelErrorText = error => {
     return String(error && (error.message || error) || error).replace(/\s+/g, ' ');
 };
 
-// Повторная попытка для второго этапа использует ту же стратегию, что и первый:
-// квота -> следующий токен; нагрузка/тайм-аут -> следующая модель.
-// При исчерпании вариантов ошибка относится только к дополнительному исследованию,
-// поэтому успешный первый этап и весь AI-фильтр не сбрасываются.
+
 const callGeminiWithFallback = async ({
     apiKeys,
     objectLink,
@@ -1770,7 +1767,7 @@ const filterAdsWithAi = async (objectLink, ads, chatId) => {
                             startKeyIndex: keyIndex,
                             stageLabel: 'Дополнительное исследование'
                         });
-
+                        for (const key of Object.keys(photosByAd)) photosByAd[key] = null;
                         researchModel = researchResult.model;
                         const finalResearchDecisions = researchResult.response;
                         const allowedResearchIds = new Set(researchChunk.map(item => item.id));
