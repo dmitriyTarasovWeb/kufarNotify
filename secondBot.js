@@ -6,6 +6,8 @@ const TelegramBot = require('./telegramCompat.js');
 const details = require('./details.js');
 const { getAdTelegramPhoto } = require('./adMedia.js');
 const { sendPhotoWithRetry } = require('./telegramPhotoSender.js');
+const { createAuditBotDelivery } = require('./auditBotDelivery.js');
+const { createGlobalSendLimiter } = require('./auditBotRateLimiter.js');
 
 const {
     DIRECTORY_PATH,
@@ -14,14 +16,17 @@ const {
     STEP_FOR_BANS,
     CHECK_BAN_TIMEOUT,
     OPTIONS_FOR_DATE,
-    EMPTY_IMAGE_URL
+    EMPTY_IMAGE_URL,
+    TIME_UNITS
 } = require('./constants.js');
 
 const { delay } = require('./helpers.js');
 const { DEFAULT_VALUES } = require('./runtimeConstants.js');
 
 const TOKEN_2 = process.env.TOKEN_2;
-const SUBSCRIBERS_FILE = path.join(DIRECTORY_PATH, 'secondBotSubscribers.json');
+const AUDIT_DATA_DIRECTORY = path.resolve(process.env.DATA_DIRECTORY || DIRECTORY_PATH);
+const SUBSCRIBERS_FILE = path.join(AUDIT_DATA_DIRECTORY, 'secondBotSubscribers.json');
+const LEGACY_SUBSCRIBERS_FILE = path.resolve(DIRECTORY_PATH, 'secondBotSubscribers.json');
 const lastChatSendTime = new Map();
 let runtimeConstantsProvider = () => ({});
 const getRuntimeConstant = (key, fallback = DEFAULT_VALUES[key]) => {
@@ -33,12 +38,22 @@ const getRuntimeConstant = (key, fallback = DEFAULT_VALUES[key]) => {
     } catch (_) { return fallback; }
 };
 
+// The audit bot has its own live-constant provider. Keep numeric conversion
+// explicit here instead of relying on an undeclared getRuntimeNumber symbol.
+const getRuntimeNumber = (key, fallback = DEFAULT_VALUES[key]) => {
+    const value = Number(getRuntimeConstant(key, fallback));
+    return Number.isFinite(value) ? value : fallback;
+};
+
 const subscribers = {};
 const chatQueues = new Map();
 
 let bot = null;
-let globalSendQueue = Promise.resolve();
-let lastGlobalSendTime = 0;
+const globalSendLimiter = createGlobalSendLimiter({
+    getGapSeconds: () => getRuntimeNumber('auditBotGlobalSendGapSeconds'),
+    delay,
+    millisecondsPerSecond: TIME_UNITS.MILLISECONDS_PER_SECOND
+});
 let maintenancePaused = false;
 let maintenanceWaitPromise = Promise.resolve();
 let releaseMaintenanceWait = null;
@@ -59,13 +74,30 @@ if (TOKEN_2) {
     bot.on('error', error =>
         console.error('Ошибка второго бота:', error.message)
     );
+
+    setImmediate(() => {
+        bot.getMe()
+            .then(info => console.log(`[audit-bot] Telegram API доступен: @${info.username || 'unknown'} (id ${info.id}).`))
+            .catch(error => console.error('[audit-bot] Не удалось проверить TOKEN_2 через getMe:', error.message));
+    });
 } else {
     console.error('TOKEN_2 не задан в .env. Второй бот аудита отключён.');
 }
 
 const readSubscribers = () => {
     try {
-        fs.mkdirSync(DIRECTORY_PATH, { recursive: true });
+        fs.mkdirSync(AUDIT_DATA_DIRECTORY, { recursive: true });
+
+        // Older versions always stored subscribers under ./data. If DATA_DIRECTORY
+        // has since been customized, migrate the existing subscription state once.
+        if (
+            path.resolve(SUBSCRIBERS_FILE) !== LEGACY_SUBSCRIBERS_FILE &&
+            !fs.existsSync(SUBSCRIBERS_FILE) &&
+            fs.existsSync(LEGACY_SUBSCRIBERS_FILE)
+        ) {
+            fs.copyFileSync(LEGACY_SUBSCRIBERS_FILE, SUBSCRIBERS_FILE);
+            console.log('[audit-bot] Перенёс список подписчиков в DATA_DIRECTORY.');
+        }
 
         if (!fs.existsSync(SUBSCRIBERS_FILE)) return;
 
@@ -102,7 +134,7 @@ const readSubscribers = () => {
 
 const saveSubscribers = () => {
     try {
-        fs.mkdirSync(DIRECTORY_PATH, { recursive: true });
+        fs.mkdirSync(AUDIT_DATA_DIRECTORY, { recursive: true });
 
         const temporaryFile = `${SUBSCRIBERS_FILE}.tmp-${process.pid}-${Date.now()}`;
         fs.writeFileSync(temporaryFile, JSON.stringify(subscribers, null, 2), { encoding: 'utf8', mode: 0o600 });
@@ -199,26 +231,7 @@ const checkSubscriberBan = (chatId, subscriber) => {
     return false;
 };
 
-const sendGloballyLimited = task => {
-    const nextTask = globalSendQueue.catch(() => {}).then(async () => {
-        const wait = Math.max(
-            0,
-            lastGlobalSendTime + getRuntimeConstant('auditBotGlobalSendGapSeconds') * TIME_UNITS.MILLISECONDS_PER_SECOND - Date.now()
-        );
-
-        if (wait > 0) await delay(wait);
-
-        try {
-            return await task();
-        } finally {
-            lastGlobalSendTime = Date.now();
-        }
-    });
-
-    globalSendQueue = nextTask.catch(() => {});
-
-    return nextTask;
-};
+const sendGloballyLimited = task => globalSendLimiter.run(task);
 
 const sendText = (chatId, text, options = {}) =>
     sendGloballyLimited(() => bot.sendMessage(chatId, text, options));
@@ -235,86 +248,15 @@ const waitForChatRate = async chatId => {
     if (wait > 0) await delay(wait);
 };
 
-const escapeHtml = value =>
-    String(value ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-
-const formatAdMessage = (ad, chatId) => {
-    let aiInfo = '';
-
-    if (ad.aiError || ad.aiMark === '⚠️') {
-        const reportUrl = ad.aiReportId ? details.getReportUrl(chatId, ad.aiReportId) : null;
-        aiInfo = reportUrl
-            ? `⚠️ Ошибка AI. <a href="${escapeHtml(reportUrl)}">Отчёт об ошибке</a>`
-            : '⚠️ Ошибка AI. Отчёт временно недоступен.';
-    } else if (ad.aiMark) {
-        const decisionTitle = ad.aiPhotoAnalyzed ? 'Решение AI (фото)' : 'Решение AI';
-        aiInfo = `${decisionTitle}: ${escapeHtml(ad.aiMark)}\nПочему: ${escapeHtml(ad.aiReason || 'Причина не указана')}`;
-    } else {
-        aiInfo = '⚪ AI не оценивал это объявление (фильтр выключен или нет доступного токена).';
-    }
-
-    const hasContractPrice = Number(ad.priceByn) === 0;
-    const price = hasContractPrice ? 'Договорная' : `${escapeHtml(ad.priceByn)} BYN`;
-    const link = String(ad.link || '');
-    const safeAdLink = /^https?:\/\//i.test(link) ? escapeHtml(link) : '';
-    const title = escapeHtml(ad.title || 'Без названия');
-    const linkedTitle = safeAdLink ? `<a href="${safeAdLink}">${title}</a>` : title;
-    const sellerId = String(ad.sellerId || '').trim();
-    const sellerUrl = sellerId ? `https://www.kufar.by/user/${encodeURIComponent(sellerId)}` : '';
-    const sellerLine = sellerUrl
-        ? `<a href="${sellerUrl}">Ссылка на продавца</a>`
-        : 'Ссылка на продавца недоступна';
-    const phoneStatus = ad.isPhone ? 'номер скрыт' : 'номер есть';
-
-    const messageParts = [
-        linkedTitle,
-        `Цена: ${price}`,
-        `Описание: ${escapeHtml(String(ad.description || '').slice(0, getRuntimeNumber('maxAdDescriptionLength')))}`,
-        `Область: ${escapeHtml(ad.stateTxt || '-')}${ad.townTxt ? ` / ${escapeHtml(ad.townTxt)}` : ''}`,
-        `Категория: ${escapeHtml(ad.categoryTxt || '-')}`,
-        `${sellerLine}, ${phoneStatus}`,
-        `[АУДИТ AI] ${aiInfo}`
-    ];
-
-    return messageParts.join('\n\n').slice(0, getRuntimeNumber('maxAdNotificationLength'));
-};
-
-const sendAuditAd = async (chatId, ad) => {
-    if (!bot) return;
-
-    const message = formatAdMessage(ad, chatId);
-    const hasContractPrice = Number(ad.priceByn) === 0;
-    const messageOptions = {
-        parse_mode: 'HTML',
-        disable_notification: hasContractPrice && ad.contractPriceSoundEnabled === false,
-        disable_web_page_preview: true
-    };
-
-    const photo = ad.telegramPhotoPromise
-        ? await ad.telegramPhotoPromise
-        : await getAdTelegramPhoto(ad);
-    if (!photo) {
-        await sendText(chatId, message, messageOptions);
-        return;
-    }
-
-    try {
-        await sendGloballyLimited(() => sendPhotoWithRetry(bot, chatId, photo, {
-            caption: message,
-            ...messageOptions
-        }));
-    } catch (error) {
-        console.error(
-            'Ошибка фотографии в аудит-боте, отправляю текст:',
-            error.message
-        );
-        await sendText(chatId, message, messageOptions);
-    }
-};
+const { sendAuditAd } = createAuditBotDelivery({
+    getBot: () => bot,
+    getRuntimeNumber,
+    getAdTelegramPhoto,
+    sendPhotoWithRetry,
+    sendGloballyLimited,
+    details,
+    logger: console
+});
 
 const checkSpamAlarm = async (chatId, subscriber, alarmsCount) => {
     const maxAlarms = getRuntimeConstant('maxAlarmsPerMinute');
@@ -364,6 +306,9 @@ const processAuditBatch = async (chatId, ads) => {
         return false;
     }
 
+    let sentCount = 0;
+    let failedCount = 0;
+
     for (let i = 0; i < ads.length; i++) {
         const latestSubscriber = getSubscriber(chatId);
 
@@ -379,27 +324,44 @@ const processAuditBatch = async (chatId, ads) => {
 
         try {
             await sendAuditAd(Number(chatId), ads[i]);
+            sentCount++;
         } catch (error) {
+            failedCount++;
             console.error(
-                'Ошибка отправки объявления в аудит-бот:',
-                error.message
+                `[audit-bot] Не удалось отправить объявление пользователю ${chatId} (${ads[i]?.link || ads[i]?.title || 'без ID'}):`,
+                error && error.stack ? error.stack : error
             );
         } finally {
             lastChatSendTime.set(String(chatId), Date.now());
         }
     }
 
-    return true;
+    if (failedCount > 0) {
+        console.error(`[audit-bot] Пачка для ${chatId} завершена: успешно ${sentCount}, ошибок ${failedCount}, всего ${ads.length}.`);
+    } else {
+        console.log(`[audit-bot] Пачка для ${chatId} отправлена: ${sentCount}/${ads.length}.`);
+    }
+    return failedCount === 0;
 };
 
 const sendAuditBatch = (chatId, ads) => {
-    if (maintenancePaused || !bot || !Array.isArray(ads) || ads.length === 0) {
+    if (maintenancePaused) {
+        console.warn(`[audit-bot] Пачка для чата ${chatId} пропущена: выполняется обслуживание.`);
         return Promise.resolve(false);
     }
+    if (!bot) {
+        console.error('[audit-bot] Невозможно отправить объявления: TOKEN_2 не задан или бот не создан.');
+        return Promise.resolve(false);
+    }
+    if (!Array.isArray(ads) || ads.length === 0) return Promise.resolve(false);
 
     const subscriber = getSubscriber(chatId);
-
-    if (!subscriber || !subscriber.enabled) {
+    if (!subscriber) {
+        console.warn(`[audit-bot] Чат ${chatId} не подключён: пользователь должен открыть второй бот и нажать /start.`);
+        return Promise.resolve(false);
+    }
+    if (!subscriber.enabled) {
+        console.warn(`[audit-bot] Отправка для чата ${chatId} отключена пользователем или администратором.`);
         return Promise.resolve(false);
     }
 
@@ -591,7 +553,7 @@ const pauseForMaintenance = async () => {
     maintenanceWaitPromise = new Promise(resolve => { releaseMaintenanceWait = resolve; });
     if (bot) await bot.pauseUpdates();
     await Promise.all([...chatQueues.values()].map(task => task.catch(() => {})));
-    await globalSendQueue.catch(() => {});
+    await globalSendLimiter.waitForIdle();
 };
 
 const resumeFromMaintenance = () => {

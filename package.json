@@ -1,6 +1,6 @@
 {
   "name": "kufar-notify",
-  "version": "2.0.6",
+  "version": "2.0.7",
   "private": true,
   "description": "KUFAR NOTIFY — мониторинг объявлений Kufar с Telegram-ботами и AI-фильтрацией",
   "main": "app.js",
@@ -11,7 +11,8 @@
   "scripts": {
     "start": "node app.js",
     "admin:reset": "node reset-admin.js",
-    "check": "node --check app.js && node --check constants.js && node --check runtimeConstants.js && node --check reset-admin.js && node --check secondBot.js && node --check telegramCompat.js && node --check telegramBtnCases.js && node --check telegramFileUrl.js && node --check telegramKeyboard.js && node --check telegramPhotoSender.js && node --check publicUrls.js && node --check chatSerialQueue.js && node --check updatePauseGate.js && node --check uiController.js && node --check adminServer.js && node --check backup.js && node --check systemMetrics.js && node --check helpers.js && node --check public/admin.js && node --test && node --check adMedia.js && node --check test/ad-media.test.js"
+    "check": "node --check app.js && node --check constants.js && node --check runtimeConstants.js && node --check reset-admin.js && node --check secondBot.js && node --check auditBotDelivery.js && node --check auditBotRateLimiter.js && node --check telegramCompat.js && node --check telegramBtnCases.js && node --check telegramFileUrl.js && node --check telegramKeyboard.js && node --check telegramPhotoSender.js && node --check publicUrls.js && node --check chatSerialQueue.js && node --check updatePauseGate.js && node --check uiController.js && node --check adminServer.js && node --check backup.js && node --check systemMetrics.js && node --check helpers.js && node --check public/admin.js && node --test && node --check adMedia.js && node --check test/ad-media.test.js",
+    "check:audit": "node --check secondBot.js && node --check auditBotDelivery.js && node --check auditBotRateLimiter.js && node --check uiController.js && node --test test/audit-bot-delivery.test.js test/audit-bot-rate-limiter.test.js"
   },
   "dependencies": {
     "@grammyjs/runner": "2.0.3",

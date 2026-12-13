@@ -234,7 +234,10 @@ function createUiController({
         if (status.allowed === false) {
             return render(chatId, '<b>Бот-аудит</b>\n\nДоступ к боту-аудиту ограничен администратором.', [[{ text: '⬅️ Назад', callback_data: 'ui:back' }]], messageId);
         }
-        let text = `<b>Бот-аудит</b>\n\nСтатус: <b>${status.everStarted ? (status.enabled ? '🟢 Запущен' : '⏸️ Остановлен') : 'Не подключён'}</b>\n\nБот-аудит отправляет объявления, прошедшие обычные фильтры, даже если AI их отклонил. Повторный запрос Gemini не выполняется.`;
+        const connectInstruction = status.everStarted
+            ? ''
+            : '\n\n<b>Важно:</b> нажмите «Перейти к боту-аудиту», а в открывшемся Telegram-чате обязательно нажмите <b>Start</b> или отправьте <code>/start</code>. Пока вы не запустите второй бот, Telegram не разрешит ему отправлять вам сообщения.';
+        let text = `<b>Бот-аудит</b>\n\nСтатус: <b>${status.everStarted ? (status.enabled ? '🟢 Запущен' : '⏸️ Остановлен') : 'Не подключён'}</b>\n\nБот-аудит отправляет объявления, прошедшие обычные фильтры, даже если AI их отклонил. Повторный запрос Gemini не выполняется.${connectInstruction}`;
         const rows = [];
         if (!status.everStarted) {
             const url = await getAuditBotLink().catch(() => null);
